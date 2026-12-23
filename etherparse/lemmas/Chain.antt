@@ -1,0 +1,42 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The chain of IPv6 extension headers ends: each header takes at least 8 bytes and no more than are left, so any
+-- number of steps beyond the bytes left gives the same answer, and `ipv6_exts` is the whole chain.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, length, ltb, not, true, ℕ,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.etherparse.specs use ext_step, walk, walk_on, Walked, ExtsError, is_ext, Content, HopByHopNotAtStart
+from native.List use length-drop
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- A header that is read takes at least 8 bytes, and no more than the slice has
+pub ext_step-fits : (k : ℕ) (s : List ℕ) (r : ℕ × ℕ × Bool) → ext_step k s ≡ Ok r → (8 ≤ r.0) × (r.0 ≤ length s)
+ext_step-fits k s r e = grind_qf
+
+walk_on-same : (k1 k2 : ℕ → ℕ → Bool → Walked) (off : ℕ) (frag : Bool) (res : Result (ℕ × ℕ × Bool) ExtsError)
+  → ((r : ℕ × ℕ × Bool) → res ≡ Ok r → k1 r.1 (off + r.0) (frag || r.2) ≡ k2 r.1 (off + r.0) (frag || r.2))
+  → walk_on k1 off frag res ≡ walk_on k2 off frag res
+walk_on-same k1 k2 off frag (Ok r) h = h r refl
+walk_on-same k1 k2 off frag (Err e) h = refl
+
+-- Enough steps: the walk gives the same with any number of them above the bytes left
+pub walk-enough : (f g next off : ℕ) (s : List ℕ) (frag : Bool) → length s - off < f → length s - off < g →
+  off ≤ length s → walk f next s off frag ≡ walk g next s off frag
+walk-enough zero g next off s frag lf lg le = absurd (omega only lf)
+walk-enough (suc f) zero next off s frag lf lg le = absurd (omega only lg)
+walk-enough (suc f) (suc g) next off s frag lf lg le =
+  ap (λ w. cond (not (is_ext next)) (Ok (next, off, frag)) (cond (eqb next 0) (Err (Content HopByHopNotAtStart)) w))
+    (walk_on-same (λ nx o fr. walk f nx s o fr) (λ nx o fr. walk g nx s o fr) off frag (ext_step next (drop off s))
+      (λ r e.
+        let ft = ext_step-fits next (drop off s) r e in
+        let ld = length-drop off s in
+        walk-enough f g r.1 (off + r.0) s (frag || r.2) (omega only (ft.0, ft.1, ld, lf, le))
+          (omega only (ft.0, ft.1, ld, lg, le)) (omega only (ft.1, ld, le))))
+
+-- One step of the walk, over a header that is read
+pub walk-step : (f next off : ℕ) (s : List ℕ) (frag : Bool) (r : ℕ × ℕ × Bool) → is_ext next ≡ true →
+  eqb next 0 ≡ false → ext_step next (drop off s) ≡ Ok r → walk (suc f) next s off frag ≡ walk f r.1 s (off + r.0) (frag || r.2)
+walk-step f next off s frag r x z e = rw (x, z, e) refl

@@ -1,0 +1,24 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from std.List use append_assoc, append-nil
+from Rattle.etherparse.specs.Lemmas.Round use udp-round-trip
+from Rattle.etherparse.specs.Lemmas.Packet use ethernet-in-order
+from Rattle.example.crate.needs use payload_range-returns-goal
+from RattleGenerated.Prelude use inl, inr, false
+from std.Path use sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, append_assoc, append-nil, udp-round-trip)
+
+pub payload_range-returns {𝓁} : payload_range-returns-goal {𝓁}
+payload_range-returns known r e = elim known.match-from_ethernet.branch [
+  | inl way ↦
+      let read = sym known.from_ethernet.ensures.value ∙ way.in-Ok.is in
+      let o = ethernet-in-order false known.args.frame.now way.in-Ok.field-0 read in
+      let p = way.fields_of-p.is in
+      let l = way.fields_of-p-layout.is in
+      grind_qf (o, p, l, way.value-is, e)
+  | inr way ↦ grind_qf ]

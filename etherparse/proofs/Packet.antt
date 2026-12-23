@@ -1,0 +1,114 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Whole packets: the answers where a match joins its arms
+
+from RattleGenerated.Prelude use ThisTarget
+mod Packet ⦃this_target : ThisTarget⦄ where
+
+from Rattle.etherparse.crate.needs use
+    tags_at-returns-in-Err-goal, tags_at-tags-preserved-goal, tags_at-returns-goal, ipv4_at-returns-goal, ipv6_at-returns-goal, transport_at-returns-then-ip_number-eq6-goal,
+    transport_at-returns-then-ip_number-eq1-goal, transport_at-returns-then-ip_number-eq58-goal
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, length, ltb, not, take, true, ℕ,
+    ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, inl, inr, refl
+from std.Path use ap, sym, ◌∙◌
+from std.List use ◌++◌
+from native.List use length-append, length-drop
+from Rattle.etherparse.specs use tags, net_at, is_vlan, vlan, at, Link, SingleVlanHeader, Rest, LenError
+from Rattle.etherparse.types use Len
+from Prim.Native.Nat use suc, zero
+
+-- One step over the VLAN tags
+pub tags-ok : (k : ℕ) (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a et : ℕ)
+  (r : SingleVlanHeader × Rest) → is_vlan et ≡ true → vlan (drop a s) ≡ Ok r →
+  tags (suc k) hd s l le vs a et ≡ tags k hd s l le (vs ++ [ r.0 ]) (a + 4) r.0.ether_type
+tags-ok k hd s l le vs a et r x e = rw (x, e) refl
+
+pub tags-err : (k : ℕ) (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a et : ℕ)
+  (e : LenError) → is_vlan et ≡ true → vlan (drop a s) ≡ Err e → tags (suc k) hd s l le vs a et ≡ Err (Len (at a e))
+tags-err k hd s l le vs a et e x v = rw (x, v) refl
+
+pub tags-net : (k : ℕ) (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a et : ℕ)
+  → is_vlan et ≡ false → tags (suc k) hd s l le vs a et ≡ net_at hd s l le vs a et
+tags-net k hd s l le vs a et x = rw x refl
+
+pub tags-zero : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a et : ℕ)
+  → tags 0 hd s l le vs a et ≡ net_at hd s l le vs a et
+tags-zero hd s l le vs a et = refl
+
+pub tags_at-returns-in-Err {𝓁} : tags_at-returns-in-Err-goal {𝓁}
+tags_at-returns-in-Err known =
+  let inv = known.tags.invariant in
+  let k : 3 - length known.tags.vlans ≡ suc (2 - length known.tags.vlans) = omega only (known.len.ensures.value, known.if-len-lt3.is) in
+  let x : is_vlan known.tags.et ≡ true = sym known.is_vlan.ensures.value ∙ known.if-is_vlan.is in
+  let v : vlan (drop known.tags.a known.args.data.now) ≡ Err known.in-Err.field-0 = cc in
+  let step = tags-err (2 - length known.tags.vlans) known.args.hd known.args.data.now known.args.link known.args.link_end
+    known.tags.vlans known.tags.a known.tags.et known.in-Err.field-0 x v in
+  cc (inv.2, k, step, known.at.ensures.value)
+
+pub tags_at-tags-preserved {𝓁} : tags_at-tags-preserved-goal {𝓁}
+tags_at-tags-preserved known =
+  let inv = known.tags.invariant in
+  let pe : known.borrow-push.new ≡ known.tags.vlans ++ [ known.in-Ok.field-0.0 ] = known.push.ensures.value in
+  let ln : length known.borrow-push.new ≡ length known.tags.vlans + 1 =
+    ap length pe ∙ length-append known.tags.vlans [ known.in-Ok.field-0.0 ] in
+  let k : 3 - length known.tags.vlans ≡ suc (3 - length known.borrow-push.new) =
+    omega only (known.len.ensures.value, known.if-len-lt3.is, ln) in
+  let x : is_vlan known.tags.et ≡ true = sym known.is_vlan.ensures.value ∙ known.if-is_vlan.is in
+  let v : vlan (drop known.tags.a known.args.data.now) ≡ Ok known.in-Ok.field-0 = cc in
+  let ix : known.index.result.now ≡ drop known.tags.a known.args.data.now = known.index.ensures.value in
+  let f : 4 ≤ length known.index.result.now = known.from_slice.ensures.fits known.in-Ok.field-0 known.in-Ok.is in
+  let step = tags-ok (3 - length known.borrow-push.new) known.args.hd known.args.data.now known.args.link known.args.link_end
+    known.tags.vlans known.tags.a known.tags.et known.in-Ok.field-0 x v in
+  let et : known.in-Ok.field-0.0.ether_type ≡ known.fields_of-v.ether_type = ap (λ h. h.ether_type) known.fields_of-v.is in
+  ( omega only (known.len.ensures.value, known.if-len-lt3.is, ln)
+  , (let d = length-drop known.tags.a known.args.data.now in omega only (f, ap length ix, d, inv.1, known.a.is))
+  , cc (inv.2, k, step, et, pe, known.a.is) )
+
+pub tags_at-returns {𝓁} : tags_at-returns-goal {𝓁}
+tags_at-returns known =
+  let inv = known.tags.invariant in
+  elim known.not-then-len-lt3.branch [
+  | inl way ↦
+    let z : 3 - length known.tags.vlans ≡ 0 = omega only (known.len.ensures.value, way.if-len-lt3.is, inv.0) in
+    cc (inv.2, z, tags-zero known.args.hd known.args.data.now known.args.link known.args.link_end known.tags.vlans known.tags.a known.tags.et,
+      known.net_at.ensures.value)
+  | inr way ↦
+    let k : 3 - length known.tags.vlans ≡ suc (2 - length known.tags.vlans) = omega only (known.len.ensures.value, way.if-len-lt3.is) in
+    let x : is_vlan known.tags.et ≡ false = sym way.is_vlan.ensures.value ∙ way.if-is_vlan.is in
+    cc (inv.2, k, tags-net (2 - length known.tags.vlans) known.args.hd known.args.data.now known.args.link known.args.link_end
+      known.tags.vlans known.tags.a known.tags.et x, known.net_at.ensures.value) ]
+
+pub ipv4_at-returns {𝓁} : ipv4_at-returns-goal {𝓁}
+ipv4_at-returns known = elim known.match-from_ipv4_slice.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦ elim way.match-from_ipv4_slice-in-Err.branch [
+    | inl w ↦ grind_qf
+    | inr (inl w) ↦ grind_qf
+    | inr (inr w) ↦ grind_qf ] ]
+
+pub ipv6_at-returns {𝓁} : ipv6_at-returns-goal {𝓁}
+ipv6_at-returns known = elim known.match-ipv6_slice_as.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦ elim way.match-ipv6_slice_as-in-Err.branch [
+    | inl w ↦ grind_qf
+    | inr (inl w) ↦ grind_qf
+    | inr (inr w) ↦ grind_qf ] ]
+
+pub transport_at-returns-then-ip_number-eq6 {𝓁} : transport_at-returns-then-ip_number-eq6-goal {𝓁}
+transport_at-returns-then-ip_number-eq6 known = elim known.match-from_slice-then-ip_number-eq6.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦ elim way.match-from_slice-in-Err.branch [
+    | inl w ↦ grind_qf
+    | inr w ↦ grind_qf ] ]
+
+pub transport_at-returns-then-ip_number-eq1 {𝓁} : transport_at-returns-then-ip_number-eq1-goal {𝓁}
+transport_at-returns-then-ip_number-eq1 known = elim known.match-from_icmpv4_slice.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦ grind_qf ]
+
+pub transport_at-returns-then-ip_number-eq58 {𝓁} : transport_at-returns-then-ip_number-eq58-goal {𝓁}
+transport_at-returns-then-ip_number-eq58 known = elim known.match-from_icmpv6_slice.branch [
+  | inl way ↦ grind_qf
+  | inr way ↦ grind_qf ]

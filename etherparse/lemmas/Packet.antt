@@ -1,0 +1,352 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The parts of a packet lie inside it, in order and without overlap: whatever the lengths in its headers say, the
+-- link header, the VLAN tags, the net layer, the transport header and the payload each start where the part before
+-- ends, and the payload ends within the slice. Each reader leaves no more than it was given, so the layers compose.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, length, ltb, min, not, take, true, ℕ,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌&&◌, ◌||◌, ◌∷◌, ◌++◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, length-drop, length-take
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.etherparse.types use SliceError, Len, Content, Header, Exts, Udp, Tcp, Icmpv4, Icmpv6, Ipv4, Ipv6, Arp, Ethernet2, LenSource, Slice, Ipv6HeaderPayloadLen
+from Rattle.etherparse.specs use
+    Rest, LenError, Layout, SlicedPacket, PacketHeaders, Sliced, Link, Net, Transport, window, packet, suffix_then,
+    udp_slice_then, tcp_then, icmp_then, transport_at, ipv4_at_then, ipv4_at, ipv6_at_then, ipv6_at, arp_at_then, arp_at,
+    net_at, tags, ip_at, eth_then, ethernet_at, headers, to_headers, at, sourced,
+    UdpHeader, TcpHeader, IcmpHeader, Ipv4Header, Ipv6Header, Ipv6Extensions, SingleVlanHeader, Ethernet2Header, ArpPacket,
+    IpPayload, V4Packet, V6Packet, ExtsError, Walked, udp, udp_slice, tcp, icmpv4, icmpv6, icmpv4_header_len, ipv4,
+    ipv4_packet, ipv4_body, ipv4_then, ipv4_auth, ip_auth, ipv6, ipv6_packet_as, ipv6_body, ipv6_then, ipv6_payload,
+    ipv6_exts_then, ipv6_exts, exts_result, start_at, chain, walk, walk_on, ext_step, is_ext, arp, arp_len, vlan,
+    ethernet2, Ipv4HeaderSliceError, Ipv6HeaderSliceError, TcpHeaderSliceError
+from Rattle.etherparse.specs.Lemmas.Chain use ext_step-fits
+
+-- ---- What is promised
+
+-- Each part starts where the part before it ends, and the payload ends within the `n` bytes of the packet
+abbrev pub InOrder : ℕ → Layout → Type 0
+InOrder n x = (x.link_end ≤ x.net_start) × (x.net_start ≤ x.net_end) × (x.net_end ≤ x.transport_end)
+  × (x.transport_end ≤ x.payload_end) × (x.payload_end ≤ n)
+
+abbrev pub Laid : ℕ → Sliced → Type 0
+Laid n (Ok p) = InOrder n p.layout
+Laid n (Err e) = ⊤
+
+-- ---- What each reader leaves
+
+abbrev pub Shorter : {H E : Type 0} → ℕ → Result (H × Rest) E → Type 0
+Shorter n (Ok r) = length r.1.now ≤ n
+Shorter n (Err e) = ⊤
+
+pub window-len : (s : List ℕ) (a b : ℕ) → length (window s a b) ≤ b - a
+window-len s a b = omega (length-drop a (take b s), length-take b s)
+
+pub udp-shorter : (w : List ℕ) → Shorter (length w) (udp w)
+udp-shorter w = grind_qf (length-drop 8 w)
+
+pub tcp-shorter : (w : List ℕ) → Shorter (length w) (tcp w)
+tcp-shorter w = grind_qf (length-drop (get_or w 12 0 / 16 * 4) w)
+
+pub icmpv4-shorter : (w : List ℕ) → Shorter (length w) (icmpv4 w)
+icmpv4-shorter w = grind_qf (length-drop (icmpv4_header_len w) w)
+
+pub icmpv6-shorter : (w : List ℕ) → Shorter (length w) (icmpv6 w)
+icmpv6-shorter w = grind_qf (length-drop 8 w)
+
+abbrev pub UdpFits : ℕ → Result UdpHeader LenError → Type 0
+UdpFits n (Ok h) = (8 ≤ n) × (h.length ≤ n) × (h.length < 8 → h.length ≡ 0)
+UdpFits n (Err e) = ⊤
+
+pub udp_slice-fits : (w : List ℕ) → UdpFits (length w) (udp_slice w)
+udp_slice-fits w = grind_qf
+
+abbrev pub VlanFits : ℕ → Result (SingleVlanHeader × Rest) LenError → Type 0
+VlanFits n (Ok r) = 4 ≤ n
+VlanFits n (Err e) = ⊤
+
+pub vlan-fits : (w : List ℕ) → VlanFits (length w) (vlan w)
+vlan-fits w = grind_qf
+
+abbrev pub EthFits : ℕ → Result (Ethernet2Header × Rest) LenError → Type 0
+EthFits n (Ok r) = 14 ≤ n
+EthFits n (Err e) = ⊤
+
+pub ethernet2-fits : (w : List ℕ) → EthFits (length w) (ethernet2 w)
+ethernet2-fits w = grind_qf
+
+abbrev pub ArpFits : ℕ → Result ArpPacket LenError → Type 0
+ArpFits n (Ok p) = arp_len p ≤ n
+ArpFits n (Err e) = ⊤
+
+pub arp-fits : (w : List ℕ) → ArpFits (length w) (arp w)
+arp-fits w =
+  grind_qf (length-drop 8 (take (8 + get_or w 4 0) w), length-take (8 + get_or w 4 0) w,
+    length-drop (8 + get_or w 4 0) (take (8 + get_or w 4 0 + get_or w 5 0) w), length-take (8 + get_or w 4 0 + get_or w 5 0) w)
+
+-- IPv4: the header and what follows it fill the slice; the payload ends at the total length, within the slice
+abbrev pub HeaderFits : ℕ → Result (Ipv4Header × Rest) (Ipv4HeaderSliceError LenError) → Type 0
+HeaderFits n (Ok r) = 20 + r.0.options.len + length r.1.now ≡ n
+HeaderFits n (Err e) = ⊤
+
+pub ipv4-fits : (w : List ℕ) → HeaderFits (length w) (ipv4 w)
+ipv4-fits w = grind_qf (length-drop (get_or w 0 0 % 16 * 4) w)
+
+abbrev pub V4Fits : ℕ → V4Packet → Type 0
+V4Fits n (Ok r) = (length r.2.now ≤ r.0.total_len) × (r.0.total_len ≤ n)
+V4Fits n (Err e) = ⊤
+
+ipv4_auth-fits : (n : ℕ) (h : Ipv4Header) (p : List ℕ) (res : Result (ℕ × ℕ) _) → length p ≤ h.total_len →
+  h.total_len ≤ n → V4Fits n (ipv4_auth h p res)
+ipv4_auth-fits n h p (Ok r) a b = (omega (length-drop r.0 p), b)
+ipv4_auth-fits n h p (Err (Len e)) a b = tt
+ipv4_auth-fits n h p (Err (Content c)) a b = tt
+
+ipv4_body-fits : (s : List ℕ) (h : Ipv4Header) (t : List ℕ) → 20 + h.options.len + length t ≡ length s →
+  V4Fits (length s) (ipv4_body s h t)
+ipv4_body-fits s h t f =
+  let k = h.total_len - (20 + h.options.len) in
+  let lt = length-take k t in
+  grind_qf (ipv4_auth-fits (length s) h (take k t) (ip_auth (take k t)))
+
+ipv4_then-fits : (s : List ℕ) (res : Result (Ipv4Header × Rest) (Ipv4HeaderSliceError LenError)) →
+  HeaderFits (length s) res → V4Fits (length s) (ipv4_then s res)
+ipv4_then-fits s (Ok r) f = ipv4_body-fits s r.0 r.1.now f
+ipv4_then-fits s (Err (Len e)) f = tt
+ipv4_then-fits s (Err (Content c)) f = tt
+
+pub ipv4_packet-fits : (w : List ℕ) → V4Fits (length w) (ipv4_packet w)
+ipv4_packet-fits w = ipv4_then-fits w (ipv4 w) (ipv4-fits w)
+
+-- IPv6: the extension headers end within the payload, which ends within the slice
+abbrev pub WalkFits : ℕ → Walked → Type 0
+WalkFits n (Ok r) = r.1 ≤ n
+WalkFits n (Err e) = ⊤
+
+walk_on-fits : (f : ℕ) (s : List ℕ) (off : ℕ) (frag : Bool) (res : Result (ℕ × ℕ × Bool) ExtsError) →
+  ((r : ℕ × ℕ × Bool) → res ≡ Ok r → WalkFits (length s) (walk f r.1 s (off + r.0) (frag || r.2))) →
+  WalkFits (length s) (walk_on (λ nx o fr. walk f nx s o fr) off frag res)
+walk_on-fits f s off frag (Ok r) k = k r refl
+walk_on-fits f s off frag (Err e) k = tt
+
+pub walk-fits : (f next : ℕ) (s : List ℕ) (off : ℕ) (frag : Bool) → off ≤ length s →
+  WalkFits (length s) (walk f next s off frag)
+walk-fits zero next s off frag le = le
+walk-fits (suc f) next s off frag le =
+  let st = walk_on-fits f s off frag (ext_step next (drop off s))
+    (λ r e. walk-fits f r.1 s (off + r.0) (frag || r.2)
+      (let ft = ext_step-fits next (drop off s) r e in let ld = length-drop off s in omega only (ft.1, ld, le))) in
+  grind_qf (st)
+
+hop-fits : (s : List ℕ) (res : Result (ℕ × ℕ × Bool) ExtsError) → ((r : ℕ × ℕ × Bool) → res ≡ Ok r → r.0 ≤ length s) →
+  WalkFits (length s) (elim res [
+    | Ok r ↦ walk (length s - r.0 + 1) r.1 s r.0 false
+    | Err e ↦ Err e ])
+hop-fits s (Ok r) h = walk-fits (length s - r.0 + 1) r.1 s r.0 false (h r refl)
+hop-fits s (Err e) h = tt
+
+abbrev pub ExtsFits : ℕ → Result (Ipv6Extensions × ℕ × Rest) ExtsError → Type 0
+ExtsFits n (Ok r) = r.0.len + length r.2.now ≤ n
+ExtsFits n (Err e) = ⊤
+
+exts_result-fits : (start : ℕ) (s : List ℕ) (res : Walked) → WalkFits (length s) res →
+  ExtsFits (length s) (exts_result start s res)
+exts_result-fits start s (Ok r) f = omega (length-drop r.1 s)
+exts_result-fits start s (Err e) f = tt
+
+pub ipv6_exts-fits : (start : ℕ) (s : List ℕ) → ExtsFits (length s) (ipv6_exts start s)
+ipv6_exts-fits start s =
+  let h = hop-fits s (ext_step 0 s) (λ r e. (ext_step-fits 0 s r e).1) in
+  let c = walk-fits (length s + 1) start s 0 false (omega) in
+  exts_result-fits start s (start_at start s) (grind_qf (h, c))
+
+abbrev pub Ipv6Fits : ℕ → Result (Ipv6Header × Rest) (Ipv6HeaderSliceError LenError) → Type 0
+Ipv6Fits n (Ok r) = 40 + length r.1.now ≡ n
+Ipv6Fits n (Err e) = ⊤
+
+pub ipv6-fits : (w : List ℕ) → Ipv6Fits (length w) (ipv6 w)
+ipv6-fits w = grind_qf (length-drop 40 w)
+
+abbrev pub V6Fits : ℕ → V6Packet → Type 0
+V6Fits n (Ok r) = 40 + r.1.len + length r.3.now ≤ n
+V6Fits n (Err e) = ⊤
+
+ipv6_exts_then-fits : (h : Ipv6Header) (src : LenSource) (real : Bool) (m n : ℕ)
+  (res : Result (Ipv6Extensions × ℕ × Rest) ExtsError) → ExtsFits m res → 40 + m ≤ n → V6Fits n (ipv6_exts_then h src real res)
+ipv6_exts_then-fits h src real m n (Ok r) f b = omega
+ipv6_exts_then-fits h src real m n (Err (Len e)) f b = tt
+ipv6_exts_then-fits h src real m n (Err (Content c)) f b = tt
+
+ipv6_body-fits : (s : List ℕ) (h : Ipv6Header) (t : List ℕ) (real : Bool) → 40 + length t ≡ length s →
+  V6Fits (length s) (ipv6_body s h t real)
+ipv6_body-fits s h t real f =
+  let e1 = ipv6_exts_then-fits h Slice real (length t) (length s) (ipv6_exts h.next_header t) (ipv6_exts-fits h.next_header t)
+    (omega only (f)) in
+  let lt = length-take h.payload_length t in
+  let e2 = ipv6_exts_then-fits h Ipv6HeaderPayloadLen real (length (take h.payload_length t)) (length s)
+    (ipv6_exts h.next_header (take h.payload_length t)) (ipv6_exts-fits h.next_header (take h.payload_length t))
+    (omega only (f, lt)) in
+  grind_qf (e1, e2)
+
+ipv6_then-fits : (s : List ℕ) (real : Bool) (res : Result (Ipv6Header × Rest) (Ipv6HeaderSliceError LenError)) →
+  Ipv6Fits (length s) res → V6Fits (length s) (ipv6_then s real res)
+ipv6_then-fits s real (Ok r) f = ipv6_body-fits s r.0 r.1.now real f
+ipv6_then-fits s real (Err (Len e)) f = tt
+ipv6_then-fits s real (Err (Content c)) f = tt
+
+pub ipv6_packet-fits : (real : Bool) (w : List ℕ) → V6Fits (length w) (ipv6_packet_as real w)
+ipv6_packet-fits real w = ipv6_then-fits w real (ipv6 w) (ipv6-fits w)
+
+-- ---- The layers compose
+
+packet-laid : (n : ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (net : Option Net) (t : Option Transport)
+  (ns ne te pe : ℕ) → le ≤ ns → ns ≤ ne → ne ≤ te → te ≤ pe → pe ≤ n → Laid n (packet l le vs net t ns ne te pe)
+packet-laid n l le vs net t ns ne te pe a b c d e = (a, b, c, d, e)
+
+suffix-laid : (n : ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (net : Net) (ns a b : ℕ) (src : LenSource)
+  (k : UdpHeader → Transport) (m : ℕ) (res : Result (UdpHeader × Rest) LenError) → le ≤ ns → ns ≤ a → a ≤ b → b ≤ n →
+  Shorter m res → m ≤ b - a → Laid n (suffix_then l le vs net ns a b src k res)
+suffix-laid n l le vs net ns a b src k m (Ok r) h1 h2 h3 h4 sh w = (h1, h2, omega, omega, h4)
+suffix-laid n l le vs net ns a b src k m (Err e) h1 h2 h3 h4 sh w = tt
+
+icmp-laid : (n : ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (net : Net) (ns a b : ℕ) (src : LenSource)
+  (k : IcmpHeader → Transport) (m : ℕ) (res : Result (IcmpHeader × Rest) LenError) → le ≤ ns → ns ≤ a → a ≤ b → b ≤ n →
+  Shorter m res → m ≤ b - a → Laid n (icmp_then l le vs net ns a b src k res)
+icmp-laid n l le vs net ns a b src k m (Ok r) h1 h2 h3 h4 sh w = (h1, h2, omega, omega, h4)
+icmp-laid n l le vs net ns a b src k m (Err e) h1 h2 h3 h4 sh w = tt
+
+tcp-laid : (n : ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (net : Net) (ns a b : ℕ) (src : LenSource)
+  (m : ℕ) (res : Result (TcpHeader × Rest) (TcpHeaderSliceError LenError)) → le ≤ ns → ns ≤ a → a ≤ b → b ≤ n →
+  Shorter m res → m ≤ b - a → Laid n (tcp_then l le vs net ns a b src res)
+tcp-laid n l le vs net ns a b src m (Ok r) h1 h2 h3 h4 sh w = (h1, h2, omega, omega, h4)
+tcp-laid n l le vs net ns a b src m (Err (Len e)) h1 h2 h3 h4 sh w = tt
+tcp-laid n l le vs net ns a b src m (Err (Content c)) h1 h2 h3 h4 sh w = tt
+
+udp_slice-laid : (n : ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (net : Net) (ns a b : ℕ) (src : LenSource)
+  (m : ℕ) (res : Result UdpHeader LenError) → le ≤ ns → ns ≤ a → a ≤ b → b ≤ n →
+  UdpFits m res → m ≤ b - a → Laid n (udp_slice_then l le vs net ns a b src res)
+udp_slice-laid n l le vs net ns a b src m (Ok h) h1 h2 h3 h4 f w =
+  let f0 = f.0 in let f1 = f.1 in let f2 = f.2 in grind_qf
+udp_slice-laid n l le vs net ns a b src m (Err e) h1 h2 h3 h4 f w = tt
+
+pub transport-laid : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (net : Net)
+  (ns a b : ℕ) (i : IpPayload) → le ≤ ns → ns ≤ a → a ≤ b → b ≤ length s →
+  Laid (length s) (transport_at hd s l le vs net ns a b i)
+transport-laid hd s l le vs net ns a b i h1 h2 h3 h4 =
+  let w = window s a b in
+  let wl = window-len s a b in
+  let n = length s in
+  let u = suffix-laid n l le vs net ns a b i.len_source (λ h. Udp h) (length w) (udp w) h1 h2 h3 h4 (udp-shorter w) wl in
+  let us = udp_slice-laid n l le vs net ns a b i.len_source (length w) (udp_slice w) h1 h2 h3 h4 (udp_slice-fits w) wl in
+  let t = tcp-laid n l le vs net ns a b i.len_source (length w) (tcp w) h1 h2 h3 h4 (tcp-shorter w) wl in
+  let c4 = icmp-laid n l le vs net ns a b i.len_source (λ h. Icmpv4 h) (length w) (icmpv4 w) h1 h2 h3 h4 (icmpv4-shorter w) wl in
+  let c6 = icmp-laid n l le vs net ns a b i.len_source (λ h. Icmpv6 h) (length w) (icmpv6 w) h1 h2 h3 h4 (icmpv6-shorter w) wl in
+  let none = packet-laid n l le vs (Some net) None ns a a b h1 h2 (omega) h3 h4 in
+  grind_qf (u, us, t, c4, c6, none)
+
+ipv4_at_then-laid : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a b m : ℕ)
+  (res : V4Packet) → le ≤ a → a ≤ b → b ≤ length s → V4Fits m res → m ≤ b - a →
+  Laid (length s) (ipv4_at_then hd s l le vs a res)
+ipv4_at_then-laid hd s l le vs a b m (Ok r) h1 h2 h3 f w =
+  transport-laid hd s l le vs (Ipv4 (record { header = r.0; payload = r.1 })) a (a + r.0.total_len - length r.2.now)
+    (a + r.0.total_len) r.1 h1 (omega) (omega) (omega)
+ipv4_at_then-laid hd s l le vs a b m (Err (Len e)) h1 h2 h3 f w = tt
+ipv4_at_then-laid hd s l le vs a b m (Err (Header c)) h1 h2 h3 f w = tt
+ipv4_at_then-laid hd s l le vs a b m (Err (Exts c)) h1 h2 h3 f w = tt
+
+pub ipv4_at-laid : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a b : ℕ) →
+  le ≤ a → a ≤ b → b ≤ length s → Laid (length s) (ipv4_at hd s l le vs a b)
+ipv4_at-laid hd s l le vs a b h1 h2 h3 =
+  ipv4_at_then-laid hd s l le vs a b (length (window s a b)) (ipv4_packet (window s a b)) h1 h2 h3
+    (ipv4_packet-fits (window s a b)) (window-len s a b)
+
+ipv6_at_then-laid : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a b m : ℕ)
+  (res : V6Packet) → le ≤ a → a ≤ b → b ≤ length s → V6Fits m res → m ≤ b - a →
+  Laid (length s) (ipv6_at_then hd s l le vs a res)
+ipv6_at_then-laid hd s l le vs a b m (Ok r) h1 h2 h3 f w =
+  transport-laid hd s l le vs (Ipv6 (record { header = r.0; exts = r.1; payload = r.2 })) a (a + 40 + r.1.len)
+    (a + 40 + r.1.len + length r.3.now) r.2 h1 (omega) (omega) (omega)
+ipv6_at_then-laid hd s l le vs a b m (Err (Len e)) h1 h2 h3 f w = tt
+ipv6_at_then-laid hd s l le vs a b m (Err (Header c)) h1 h2 h3 f w = tt
+ipv6_at_then-laid hd s l le vs a b m (Err (Exts c)) h1 h2 h3 f w = tt
+
+pub ipv6_at-laid : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a b : ℕ) →
+  le ≤ a → a ≤ b → b ≤ length s → Laid (length s) (ipv6_at hd s l le vs a b)
+ipv6_at-laid hd s l le vs a b h1 h2 h3 =
+  ipv6_at_then-laid hd s l le vs a b (length (window s a b)) (ipv6_packet_as hd (window s a b)) h1 h2 h3
+    (ipv6_packet-fits hd (window s a b)) (window-len s a b)
+
+arp_at_then-laid : (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a : ℕ) (res : Result ArpPacket LenError)
+  → le ≤ a → a ≤ length s → ArpFits (length (drop a s)) res → Laid (length s) (arp_at_then l le vs a res)
+arp_at_then-laid s l le vs a (Ok p) h1 h2 f = let d = length-drop a s in (h1, omega, omega, omega, omega)
+arp_at_then-laid s l le vs a (Err e) h1 h2 f = tt
+
+pub net-laid : (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a et : ℕ) →
+  le ≤ a → a ≤ length s → Laid (length s) (net_at hd s l le vs a et)
+net-laid hd s l le vs a et h1 h2 =
+  let v4 = ipv4_at-laid hd s l le vs a (length s) h1 h2 (omega) in
+  let v6 = ipv6_at-laid hd s l le vs a (length s) h1 h2 (omega) in
+  let ar = arp_at_then-laid s l le vs a (arp (drop a s)) h1 h2 (arp-fits (drop a s)) in
+  let no = packet-laid (length s) l le vs None None a a a (length s) h1 (omega) (omega) h2 (omega) in
+  grind_qf (v4, v6, ar, no)
+
+vlan-step-laid : (k : ℕ) (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a : ℕ)
+  (rec : (vs2 : List SingleVlanHeader) (a2 et2 : ℕ) → le ≤ a2 → a2 ≤ length s → Laid (length s) (tags k hd s l le vs2 a2 et2))
+  (res : Result (SingleVlanHeader × Rest) LenError) → le ≤ a → VlanFits (length (drop a s)) res →
+  Laid (length s) (elim res [
+    | Ok r ↦ tags k hd s l le (vs ++ [ r.0 ]) (a + 4) r.0.ether_type
+    | Err e ↦ Err (Len (at a e)) ])
+vlan-step-laid k hd s l le vs a rec (Ok r) h1 f =
+  let d = length-drop a s in rec (vs ++ [ r.0 ]) (a + 4) r.0.ether_type (omega) (omega)
+vlan-step-laid k hd s l le vs a rec (Err e) h1 f = tt
+
+pub tags-laid : (k : ℕ) (hd : Bool) (s : List ℕ) (l : Option Link) (le : ℕ) (vs : List SingleVlanHeader) (a et : ℕ) →
+  le ≤ a → a ≤ length s → Laid (length s) (tags k hd s l le vs a et)
+tags-laid zero hd s l le vs a et h1 h2 = net-laid hd s l le vs a et h1 h2
+tags-laid (suc k) hd s l le vs a et h1 h2 =
+  let st = vlan-step-laid k hd s l le vs a (λ vs2 a2 et2 p q. tags-laid k hd s l le vs2 a2 et2 p q) (vlan (drop a s)) h1
+    (vlan-fits (drop a s)) in
+  let nt = net-laid hd s l le vs a et h1 h2 in
+  grind_qf (st, nt)
+
+pub ip-laid : (hd : Bool) (s : List ℕ) → Laid (length s) (ip_at hd s)
+ip-laid hd s =
+  let v4 = ipv4_at-laid hd s None 0 [] 0 (length s) (omega) (omega) (omega) in
+  let v6 = ipv6_at-laid hd s None 0 [] 0 (length s) (omega) (omega) (omega) in
+  grind_qf (v4, v6)
+
+eth_then-laid : (hd : Bool) (s : List ℕ) (res : Result (Ethernet2Header × Rest) LenError) → EthFits (length s) res →
+  Laid (length s) (eth_then hd s res)
+eth_then-laid hd s (Ok r) f = tags-laid 3 hd s (Some (Ethernet2 r.0)) 14 [] 14 r.0.ether_type (omega) f
+eth_then-laid hd s (Err e) f = tt
+
+pub ethernet-laid : (hd : Bool) (s : List ℕ) → Laid (length s) (ethernet_at hd s)
+ethernet-laid hd s = eth_then-laid hd s (ethernet2 s) (ethernet2-fits s)
+
+-- ---- For callers: where the parts of a packet that was read lie
+
+-- `SlicedPacket::from_ethernet`, and with `hd` as true `PacketHeaders::from_ethernet_slice`
+pub ethernet-in-order : (hd : Bool) (s : List ℕ) (p : SlicedPacket) → ethernet_at hd s ≡ Ok p → InOrder (length s) p.layout
+ethernet-in-order hd s p e = subst (Laid (length s)) e (ethernet-laid hd s)
+
+-- `SlicedPacket::from_ether_type` and `PacketHeaders::from_ether_type`
+pub ether_type-in-order : (hd : Bool) (s : List ℕ) (l : Option Link) (et : ℕ) (p : SlicedPacket) →
+  tags 3 hd s l 0 [] 0 et ≡ Ok p → InOrder (length s) p.layout
+ether_type-in-order hd s l et p e = subst (Laid (length s)) e (tags-laid 3 hd s l 0 [] 0 et (omega) (omega))
+
+-- `SlicedPacket::from_ip` and `PacketHeaders::from_ip_slice`
+pub ip-in-order : (hd : Bool) (s : List ℕ) (p : SlicedPacket) → ip_at hd s ≡ Ok p → InOrder (length s) p.layout
+ip-in-order hd s p e = subst (Laid (length s)) e (ip-laid hd s)
+
+abbrev pub HeadersLaid : ℕ → Result PacketHeaders (SliceError LenError) → Type 0
+HeadersLaid n (Ok p) = InOrder n p.layout
+HeadersLaid n (Err e) = ⊤
+
+headers-laid : (n : ℕ) (r : Sliced) → Laid n r → HeadersLaid n (headers r)
+headers-laid n (Ok p) h = h
+headers-laid n (Err e) h = tt
+
+-- The same for what `PacketHeaders` gives
+pub headers-in-order : (n : ℕ) (r : Sliced) (p : PacketHeaders) → Laid n r → headers r ≡ Ok p → InOrder n p.layout
+headers-in-order n r p h e = subst (HeadersLaid n) e (headers-laid n r h)

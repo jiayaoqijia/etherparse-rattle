@@ -1,0 +1,1643 @@
+// Copyright 2026 The etherparse-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The headers of network packets, as the Rust crate `etherparse` 0.21.1 reads and writes them.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::marker::Model;
+use core::slice::copy_chunk_at;
+use std::simd::{Simd, u8x32};
+
+ghost { from native.List use replicate };
+
+/// Where the length came from that was too short
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum LenSource {
+    Slice,
+    Ipv4HeaderTotalLen,
+    Ipv6HeaderPayloadLen,
+    UdpHeaderLen,
+    TcpHeaderLen,
+    ArpAddrLengths,
+}
+
+/// The layer that was cut off
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Layer {
+    Ethernet2Header,
+    VlanHeader,
+    Arp,
+    Ipv4Header,
+    Ipv4Packet,
+    IpAuthHeader,
+    Ipv6Header,
+    Ipv6Packet,
+    Ipv6ExtHeader,
+    Ipv6FragHeader,
+    UdpHeader,
+    UdpPayload,
+    TcpHeader,
+    Icmpv4,
+    Icmpv4Timestamp,
+    Icmpv4TimestampReply,
+    Icmpv6,
+    IpHeader,
+}
+
+/// A slice too short for what it should hold
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct LenError {
+    pub required_len: usize,
+    pub len: usize,
+    pub len_source: LenSource,
+    pub layer: Layer,
+    pub layer_start_offset: usize,
+}
+
+impl Model for LenError {
+    ghost Value = { specs.LenError };
+    ghost LenError = { λ required_len len len_source layer layer_start_offset. record { required_len = required_len; len = len; len_source = len_source; layer = layer; layer_start_offset = layer_start_offset } };
+}
+
+/// The header of an Ethernet II frame
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ethernet2Header {
+    pub source: [u8; 6],
+    pub destination: [u8; 6],
+    pub ether_type: u16,
+}
+
+impl Model for Ethernet2Header {
+    ghost Value = { specs.Ethernet2Header };
+    ghost Ethernet2Header = { λ source destination ether_type. record { source = source; destination = destination; ether_type = ether_type } };
+}
+
+// ---- The Internet checksum (RFC 1071), from smoltcp/src/lib.rt of smoltcp-rattle at commit aa7bf33
+
+/// One's complement addition of two 16-bit numbers.
+fn add1(a: u16, b: u16) -> u16
+    ensures { result ≡ specs.add1 a b }
+{
+    let s = a as u32 + b as u32;
+    if s > 65535 { (s - 65535) as u16 } else { s as u16 }
+}
+
+/// The one's complement sum of the bytes as big-endian 16-bit words, a word at a time.
+fn data_scalar(bytes: &[u8]) -> u16
+    ensures { result ≡ specs.sum bytes.now }
+{
+    let n = bytes.len();
+    let mut acc: u16 = 0;
+    let mut i: usize = 0;
+    while i + 1 < n {
+        acc = add1(acc, 256 * bytes[i] as u16 + bytes[i + 1] as u16);
+        i = i + 2;
+    }
+    if i < n { add1(acc, 256 * bytes[i] as u16) } else { acc }
+}
+
+/// The 32 lanes after the first `chunks` blocks of 32 bytes: each is the plain sum of the bytes at its place in the
+/// blocks.
+#[total]
+fn lane_sums(bytes: &[u8], chunks: usize) -> Simd<u32, 32>
+    requires { 32 * chunks ≤ length bytes.now }
+    ensures { result ≡ specs.cols chunks bytes.now }
+{
+    let mut acc = Simd::<u32, 32>::splat(0);
+    let mut c: usize = 0;
+    while c < chunks {
+        let v = u8x32::from_array(copy_chunk_at::<u8, 32>(bytes, 32 * c));
+        acc = acc + v.cast::<u32>();
+        c = c + 1;
+    }
+    acc
+}
+
+/// The one's complement sum of 16-bit words whose plain sum is `total`: the sum, folded once.
+#[total]
+fn folded(total: u64) -> u16
+    ensures { result ≡ specs.norm total }
+{
+    if total == 0 { 0 } else { ((total - 1) % 65535 + 1) as u16 }
+}
+
+/// The one's complement sum of the bytes as big-endian 16-bit words, without the final complement, as RFC 1071
+/// defines it. An odd last byte is padded with zero. The bytes go 32 at a time into vector lanes as plain sums, and
+/// the sum of the lanes is folded once at the end.
+pub fn data(bytes: &[u8]) -> u16
+    ensures { result ≡ specs.sum bytes.now }
+{
+    let n = bytes.len();
+    if n >= 536870912 {
+        return data_scalar(bytes);
+    }
+    let chunks = n / 32;
+    let lanes = lane_sums(bytes, chunks).to_array();
+    let mut total: u64 = 0;
+    let mut j: usize = 0;
+    while j < 32 {
+        total = total + if j % 2 == 0 { 256 * lanes[j] as u64 } else { lanes[j] as u64 };
+        j = j + 1;
+    }
+    let mut i: usize = 32 * chunks;
+    while i < n {
+        total = total + if i % 2 == 0 { 256 * bytes[i] as u64 } else { bytes[i] as u64 };
+        i = i + 1;
+    }
+    folded(total)
+}
+
+
+/// The IP version or header length of an IPv4 header is wrong
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv4HeaderError {
+    /// The version number, which isn't 4
+    UnexpectedVersion(u8),
+    /// The header length in 32-bit words, which is below 5
+    HeaderLengthSmallerThanHeader(u8),
+}
+
+/// Why an IPv4 header could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv4HeaderSliceError {
+    Len(LenError),
+    Content(Ipv4HeaderError),
+}
+
+/// The IP version of an IPv6 header is wrong
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv6HeaderError {
+    /// The version number, which isn't 6
+    UnexpectedVersion(u8),
+}
+
+/// Why an IPv6 header could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv6HeaderSliceError {
+    Len(LenError),
+    Content(Ipv6HeaderError),
+}
+
+/// The data offset of a TCP header is wrong
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum TcpHeaderError {
+    /// The data offset in 32-bit words, which is below 5
+    DataOffsetTooSmall(u8),
+}
+
+/// Why a TCP header could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum TcpHeaderSliceError {
+    Len(LenError),
+    Content(TcpHeaderError),
+}
+
+/// A length too large for the field that has to hold it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct ValueTooBigError {
+    pub actual: usize,
+    pub max_allowed: usize,
+}
+
+// ---- Bytes
+
+fn be16(s: &[u8], a: usize) -> u16
+    requires { a + 2 ≤ length s.now }
+    ensures { result ≡ specs.be16 s.now a }
+{
+    256 * s[a] as u16 + s[a + 1] as u16
+}
+
+fn be32(s: &[u8], a: usize) -> u32
+    requires { a + 4 ≤ length s.now }
+    ensures { result ≡ specs.be32 s.now a }
+{
+    65536 * be16(s, a) as u32 + be16(s, a + 2) as u32
+}
+
+fn four(s: &[u8], a: usize) -> [u8; 4]
+    requires { a + 4 ≤ length s.now }
+    ensures { result ≡ take 4 (drop a s.now) }
+{
+    [s[a], s[a + 1], s[a + 2], s[a + 3]]
+}
+
+fn six(s: &[u8], a: usize) -> [u8; 6]
+    requires { a + 6 ≤ length s.now }
+    ensures { result ≡ take 6 (drop a s.now) }
+{
+    [s[a], s[a + 1], s[a + 2], s[a + 3], s[a + 4], s[a + 5]]
+}
+
+fn sixteen(s: &[u8], a: usize) -> [u8; 16]
+    requires { a + 16 ≤ length s.now }
+    ensures { result ≡ take 16 (drop a s.now) }
+{
+    [s[a], s[a + 1], s[a + 2], s[a + 3], s[a + 4], s[a + 5], s[a + 6], s[a + 7],
+     s[a + 8], s[a + 9], s[a + 10], s[a + 11], s[a + 12], s[a + 13], s[a + 14], s[a + 15]]
+}
+
+/// Up to 40 bytes from `a` on, with zeros after them: the room for the options of IPv4 and TCP
+fn options_at(s: &[u8], a: usize, n: usize) -> [u8; 40]
+    requires fits { a + n ≤ length s.now }
+    requires room { n ≤ 40 }
+    ensures { result ≡ take n (drop a s.now) ++ replicate (40 - n) 0 }
+{
+    let mut buf = [0u8; 40];
+    let mut i: usize = 0;
+    while i < n {
+        buf[i] = s[a + i];
+        i = i + 1;
+    }
+    buf
+}
+
+/// Appends a number as two bytes, the most significant first
+fn push2(out: &mut Vec<u8>, v: u16)
+    ensures { out.new ≡ out.old ++ specs.be2 v }
+{
+    out.push((v / 256) as u8);
+    out.push((v % 256) as u8);
+}
+
+fn push4(out: &mut Vec<u8>, v: u32)
+    ensures { out.new ≡ out.old ++ specs.be4 v }
+{
+    push2(out, (v / 65536) as u16);
+    push2(out, (v % 65536) as u16);
+}
+
+fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+fn push_first(out: &mut Vec<u8>, bytes: &[u8; 40], n: u8)
+    ensures { out.new ≡ out.old ++ take n bytes.now }
+{
+    let mut i: usize = 0;
+    while i < n as usize && i < 40 {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn bit(v: u8, k: u8) -> bool
+    requires { k < 8 }
+    ensures { result ≡ specs.bit v k }
+{
+    (v >> k) % 2 == 1
+}
+
+fn flag(b: bool, v: u8) -> u8
+    ensures { result ≡ cond b v 0 }
+{
+    if b { v } else { 0 }
+}
+
+// ---- Ethernet II
+
+impl Ethernet2Header {
+    pub const LEN: usize = 14;
+
+    /// The header at the start of the slice, and the rest
+    pub fn from_slice(slice: &[u8]) -> Result<(Ethernet2Header, &[u8]), LenError>
+        ensures { result ≡ specs.ethernet2 slice.now }
+        ensures fits { (r : specs.Ethernet2Header × specs.Rest) → result ≡ Ok r → 14 ≤ length slice.now }
+    {
+        if slice.len() < 14 {
+            return Err(LenError { required_len: 14, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Ethernet2Header, layer_start_offset: 0 });
+        }
+        let header = Ethernet2Header { destination: six(slice, 0), source: six(slice, 6), ether_type: be16(slice, 12) };
+        Ok((header, &slice[14..]))
+    }
+
+    /// The 14 bytes of the header
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.ethernet2_bytes self.now }
+    {
+        let mut out = Vec::new();
+        push_all(&mut out, &self.destination);
+        push_all(&mut out, &self.source);
+        push2(&mut out, self.ether_type);
+        out
+    }
+}
+
+// ---- IEEE 802.1Q VLAN
+
+/// A VLAN tag: the priority code point (3 bits), the drop eligible indicator, the VLAN identifier (12 bits) and the
+/// ether type of what follows
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct SingleVlanHeader {
+    pub pcp: u8,
+    pub drop_eligible_indicator: bool,
+    pub vlan_id: u16,
+    pub ether_type: u16,
+}
+
+impl Model for SingleVlanHeader {
+    ghost Value = { specs.SingleVlanHeader };
+    ghost SingleVlanHeader = { λ pcp drop_eligible_indicator vlan_id ether_type. record { pcp = pcp; drop_eligible_indicator = drop_eligible_indicator; vlan_id = vlan_id; ether_type = ether_type } };
+}
+
+impl SingleVlanHeader {
+    pub const LEN: usize = 4;
+
+    /// The tag at the start of the slice, and the rest
+    pub fn from_slice(slice: &[u8]) -> Result<(SingleVlanHeader, &[u8]), LenError>
+        ensures { result ≡ specs.vlan slice.now }
+        ensures offset { (e : specs.LenError) → result ≡ Err e → e.layer_start_offset ≡ 0 }
+        ensures fits { (r : specs.SingleVlanHeader × specs.Rest) → result ≡ Ok r → 4 ≤ length slice.now }
+    {
+        if slice.len() < 4 {
+            return Err(LenError { required_len: 4, len: slice.len(), len_source: LenSource::Slice, layer: Layer::VlanHeader, layer_start_offset: 0 });
+        }
+        let header = SingleVlanHeader {
+            pcp: slice[0] / 32,
+            drop_eligible_indicator: bit(slice[0], 4),
+            vlan_id: be16(slice, 0) % 4096,
+            ether_type: be16(slice, 2),
+        };
+        Ok((header, &slice[4..]))
+    }
+
+    /// The 4 bytes of the tag. Only the low 3 bits of `pcp` and the low 12 of `vlan_id` are written.
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.vlan_bytes self.now }
+    {
+        let mut out = Vec::new();
+        out.push(self.pcp % 8 * 32 + flag(self.drop_eligible_indicator, 16) + (self.vlan_id / 256 % 16) as u8);
+        out.push((self.vlan_id % 256) as u8);
+        push2(&mut out, self.ether_type);
+        out
+    }
+}
+
+// ---- IPv4 (RFC 791)
+
+/// The options of an IPv4 header: `len` bytes of `buf`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv4Options {
+    pub len: u8,
+    pub buf: [u8; 40],
+}
+
+impl Model for Ipv4Options {
+    ghost Value = { specs.Options };
+    ghost Ipv4Options = { λ len buf. record { len = len; buf = buf } };
+}
+
+/// An IPv4 header
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv4Header {
+    pub dscp: u8,
+    pub ecn: u8,
+    pub total_len: u16,
+    pub identification: u16,
+    pub dont_fragment: bool,
+    pub more_fragments: bool,
+    pub fragment_offset: u16,
+    pub time_to_live: u8,
+    pub protocol: u8,
+    pub header_checksum: u16,
+    pub source: [u8; 4],
+    pub destination: [u8; 4],
+    pub options: Ipv4Options,
+}
+
+impl Model for Ipv4Header {
+    ghost Value = { specs.Ipv4Header };
+    ghost Ipv4Header = { λ dscp ecn total_len identification dont_fragment more_fragments fragment_offset time_to_live protocol header_checksum source destination options. record { dscp = dscp; ecn = ecn; total_len = total_len; identification = identification; dont_fragment = dont_fragment; more_fragments = more_fragments; fragment_offset = fragment_offset; time_to_live = time_to_live; protocol = protocol; header_checksum = header_checksum; source = source; destination = destination; options = options } };
+}
+
+impl Ipv4Header {
+    pub const MIN_LEN: usize = 20;
+
+    /// The header at the start of the slice, with its options, and the rest
+    pub fn from_slice(slice: &[u8]) -> Result<(Ipv4Header, &[u8]), Ipv4HeaderSliceError>
+        ensures { result ≡ specs.ipv4 slice.now }
+    {
+        if slice.len() < 20 {
+            return Err(Ipv4HeaderSliceError::Len(LenError { required_len: 20, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Ipv4Header, layer_start_offset: 0 }));
+        }
+        let version = slice[0] / 16;
+        let ihl = slice[0] % 16;
+        if version != 4 {
+            return Err(Ipv4HeaderSliceError::Content(Ipv4HeaderError::UnexpectedVersion(version)));
+        }
+        if ihl < 5 {
+            return Err(Ipv4HeaderSliceError::Content(Ipv4HeaderError::HeaderLengthSmallerThanHeader(ihl)));
+        }
+        let header_len = ihl as usize * 4;
+        if slice.len() < header_len {
+            return Err(Ipv4HeaderSliceError::Len(LenError { required_len: header_len, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Ipv4Header, layer_start_offset: 0 }));
+        }
+        let header = Ipv4Header {
+            dscp: slice[1] / 4,
+            ecn: slice[1] % 4,
+            total_len: be16(slice, 2),
+            identification: be16(slice, 4),
+            dont_fragment: bit(slice[6], 6),
+            more_fragments: bit(slice[6], 5),
+            fragment_offset: be16(slice, 6) % 8192,
+            time_to_live: slice[8],
+            protocol: slice[9],
+            header_checksum: be16(slice, 10),
+            source: four(slice, 12),
+            destination: four(slice, 16),
+            options: Ipv4Options { len: (header_len - 20) as u8, buf: options_at(slice, 20, header_len - 20) },
+        };
+        Ok((header, &slice[header_len..]))
+    }
+
+    /// The length of the header with its options, in bytes
+    pub fn header_len(&self) -> usize
+        ensures { result ≡ 20 + self.now.options.len }
+    {
+        20 + self.options.len as usize
+    }
+
+    /// The bytes of the header, with its options. Only the low bits that fit are written of `dscp` (6), `ecn` (2) and
+    /// `fragment_offset` (13).
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.ipv4_bytes self.now }
+    {
+        let mut out = Vec::new();
+        out.push(64 + ((20 + self.options.len as u16) / 4 % 16) as u8);
+        out.push(self.dscp % 64 * 4 + self.ecn % 4);
+        push2(&mut out, self.total_len);
+        push2(&mut out, self.identification);
+        out.push(flag(self.dont_fragment, 64) + flag(self.more_fragments, 32) + (self.fragment_offset / 256 % 32) as u8);
+        out.push((self.fragment_offset % 256) as u8);
+        out.push(self.time_to_live);
+        out.push(self.protocol);
+        push2(&mut out, self.header_checksum);
+        push_all(&mut out, &self.source);
+        push_all(&mut out, &self.destination);
+        push_first(&mut out, &self.options.buf, self.options.len);
+        out
+    }
+
+    /// The checksum of the header, as RFC 1071 defines it, with its own checksum field taken as 0
+    pub fn calc_header_checksum(&self) -> u16
+        ensures { result ≡ specs.ipv4_checksum self.now }
+    {
+        let mut zeroed = *self;
+        zeroed.header_checksum = 0;
+        let bytes = zeroed.to_bytes();
+        65535 - data(&bytes)
+    }
+}
+
+// ---- IPv6 (RFC 8200)
+
+/// The fixed header of IPv6
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv6Header {
+    pub traffic_class: u8,
+    pub flow_label: u32,
+    pub payload_length: u16,
+    pub next_header: u8,
+    pub hop_limit: u8,
+    pub source: [u8; 16],
+    pub destination: [u8; 16],
+}
+
+impl Model for Ipv6Header {
+    ghost Value = { specs.Ipv6Header };
+    ghost Ipv6Header = { λ traffic_class flow_label payload_length next_header hop_limit source destination. record { traffic_class = traffic_class; flow_label = flow_label; payload_length = payload_length; next_header = next_header; hop_limit = hop_limit; source = source; destination = destination } };
+}
+
+impl Ipv6Header {
+    pub const LEN: usize = 40;
+
+    /// The header at the start of the slice, and the rest
+    pub fn from_slice(slice: &[u8]) -> Result<(Ipv6Header, &[u8]), Ipv6HeaderSliceError>
+        ensures { result ≡ specs.ipv6 slice.now }
+    {
+        if slice.len() < 40 {
+            return Err(Ipv6HeaderSliceError::Len(LenError { required_len: 40, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Ipv6Header, layer_start_offset: 0 }));
+        }
+        let version = slice[0] / 16;
+        if version != 6 {
+            return Err(Ipv6HeaderSliceError::Content(Ipv6HeaderError::UnexpectedVersion(version)));
+        }
+        let header = Ipv6Header {
+            traffic_class: slice[0] % 16 * 16 + slice[1] / 16,
+            flow_label: (slice[1] % 16) as u32 * 65536 + be16(slice, 2) as u32,
+            payload_length: be16(slice, 4),
+            next_header: slice[6],
+            hop_limit: slice[7],
+            source: sixteen(slice, 8),
+            destination: sixteen(slice, 24),
+        };
+        Ok((header, &slice[40..]))
+    }
+
+    /// The 40 bytes of the header. Only the low 20 bits of `flow_label` are written.
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.ipv6_bytes self.now }
+    {
+        let mut out = Vec::new();
+        out.push(96 + self.traffic_class / 16);
+        out.push(self.traffic_class % 16 * 16 + (self.flow_label / 65536 % 16) as u8);
+        out.push((self.flow_label / 256 % 256) as u8);
+        out.push((self.flow_label % 256) as u8);
+        push2(&mut out, self.payload_length);
+        out.push(self.next_header);
+        out.push(self.hop_limit);
+        push_all(&mut out, &self.source);
+        push_all(&mut out, &self.destination);
+        out
+    }
+}
+
+// ---- IPv6 extension headers (RFC 8200, section 4; RFC 4302 for the authentication header)
+
+/// The length field of an authentication header is 0
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum IpAuthHeaderError {
+    ZeroPayloadLen,
+}
+
+/// What is wrong in a chain of IPv6 extension headers
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv6ExtsHeaderError {
+    /// A hop-by-hop header after the first place
+    HopByHopNotAtStart,
+    IpAuth(IpAuthHeaderError),
+}
+
+/// Why a chain of IPv6 extension headers could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv6ExtsHeaderSliceError {
+    Len(LenError),
+    Content(Ipv6ExtsHeaderError),
+}
+
+/// The extension headers at the start of an IPv6 payload: the number of the first if there is one, whether a fragment
+/// header splits the payload, and how many bytes they take, which is the length of the crate's `slice()`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv6ExtensionsSlice {
+    pub first_header: Option<u8>,
+    pub fragmented: bool,
+    pub len: usize,
+}
+
+impl Model for Ipv6ExtensionsSlice {
+    ghost Value = { specs.Ipv6Extensions };
+    ghost Ipv6ExtensionsSlice = { λ first_header fragmented len. record { first_header = first_header; fragmented = fragmented; len = len } };
+}
+
+/// Whether an IP protocol number is one of the extension headers that the chain reads
+fn is_ext(n: u8) -> bool
+    ensures { result ≡ specs.is_ext n }
+{
+    n == 0 || n == 60 || n == 43 || n == 44 || n == 51
+}
+
+/// One extension header of the given kind at the start of the slice: its length, the next header, and whether it
+/// fragments the payload
+fn ext_step(kind: u8, s: &[u8]) -> Result<(usize, u8, bool), Ipv6ExtsHeaderSliceError>
+    ensures { result ≡ specs.ext_step kind s.now }
+{
+    if kind == 44 {
+        if s.len() < 8 {
+            return Err(Ipv6ExtsHeaderSliceError::Len(LenError { required_len: 8, len: s.len(), len_source: LenSource::Slice, layer: Layer::Ipv6FragHeader, layer_start_offset: 0 }));
+        }
+        let fragmenting = s[3] % 2 == 1 || be16(s, 2) / 8 != 0;
+        return Ok((8, s[0], fragmenting));
+    }
+    if kind == 51 {
+        if s.len() < 12 {
+            return Err(Ipv6ExtsHeaderSliceError::Len(LenError { required_len: 12, len: s.len(), len_source: LenSource::Slice, layer: Layer::IpAuthHeader, layer_start_offset: 0 }));
+        }
+        if s[1] < 1 {
+            return Err(Ipv6ExtsHeaderSliceError::Content(Ipv6ExtsHeaderError::IpAuth(IpAuthHeaderError::ZeroPayloadLen)));
+        }
+        let len = (s[1] as usize + 2) * 4;
+        if s.len() < len {
+            return Err(Ipv6ExtsHeaderSliceError::Len(LenError { required_len: len, len: s.len(), len_source: LenSource::Slice, layer: Layer::IpAuthHeader, layer_start_offset: 0 }));
+        }
+        return Ok((len, s[0], false));
+    }
+    if s.len() < 8 {
+        return Err(Ipv6ExtsHeaderSliceError::Len(LenError { required_len: 8, len: s.len(), len_source: LenSource::Slice, layer: Layer::Ipv6ExtHeader, layer_start_offset: 0 }));
+    }
+    let len = (s[1] as usize + 1) * 8;
+    if s.len() < len {
+        return Err(Ipv6ExtsHeaderSliceError::Len(LenError { required_len: len, len: s.len(), len_source: LenSource::Slice, layer: Layer::Ipv6ExtHeader, layer_start_offset: 0 }));
+    }
+    Ok((len, s[0], false))
+}
+
+impl Ipv6ExtensionsSlice {
+    /// The extension headers at the start of the payload of an IPv6 header whose next header is `start`, the number
+    /// of what follows them, and the rest. A hop-by-hop header may only come first; the chain ends at the first
+    /// number that isn't hop-by-hop (0), routing (43), fragment (44), authentication (51) or destination options (60).
+    pub fn from_slice(start: u8, slice: &[u8]) -> Result<(Ipv6ExtensionsSlice, u8, &[u8]), Ipv6ExtsHeaderSliceError>
+        ensures { result ≡ specs.ipv6_exts start slice.now }
+        ensures offset { (e : specs.LenError) → result ≡ Err (types.Len e) → e.layer_start_offset ≤ length slice.now }
+        ensures fits { (r : specs.Ipv6Extensions × ℕ × specs.Rest) → result ≡ Ok r → r.0.len + length r.2.now ≤ length slice.now }
+    {
+        let mut off: usize = 0;
+        let mut next = start;
+        let mut fragmented = false;
+        if start == 0 {
+            match ext_step(0, slice) {
+                Ok((len, nx, _)) => {
+                    off = len;
+                    next = nx;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        'chain: while is_ext(next) {
+            if next == 0 {
+                return Err(Ipv6ExtsHeaderSliceError::Content(Ipv6ExtsHeaderError::HopByHopNotAtStart));
+            }
+            match ext_step(next, &slice[off..]) {
+                Ok((len, nx, fr)) => {
+                    off = off + len;
+                    next = nx;
+                    fragmented = fragmented || fr;
+                }
+                Err(Ipv6ExtsHeaderSliceError::Len(l)) => {
+                    return Err(Ipv6ExtsHeaderSliceError::Len(LenError { required_len: l.required_len, len: l.len, len_source: l.len_source, layer: l.layer, layer_start_offset: l.layer_start_offset + off }));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let first_header = if off == 0 { None } else { Some(start) };
+        Ok((Ipv6ExtensionsSlice { first_header, fragmented, len: off }, next, &slice[off..]))
+    }
+}
+
+// ---- UDP (RFC 768)
+
+/// A UDP header
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct UdpHeader {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub length: u16,
+    pub checksum: u16,
+}
+
+impl Model for UdpHeader {
+    ghost Value = { specs.UdpHeader };
+    ghost UdpHeader = { λ source_port destination_port length checksum. record { source_port = source_port; destination_port = destination_port; length = length; checksum = checksum } };
+}
+
+impl UdpHeader {
+    pub const LEN: usize = 8;
+
+    /// The header at the start of the slice, and the rest
+    pub fn from_slice(slice: &[u8]) -> Result<(UdpHeader, &[u8]), LenError>
+        ensures { result ≡ specs.udp slice.now }
+        ensures fits { (r : specs.UdpHeader × specs.Rest) → result ≡ Ok r → length r.1.now ≤ length slice.now }
+    {
+        if slice.len() < 8 {
+            return Err(LenError { required_len: 8, len: slice.len(), len_source: LenSource::Slice, layer: Layer::UdpHeader, layer_start_offset: 0 });
+        }
+        let header = UdpHeader { source_port: be16(slice, 0), destination_port: be16(slice, 2), length: be16(slice, 4), checksum: be16(slice, 6) };
+        Ok((header, &slice[8..]))
+    }
+
+    /// The 8 bytes of the header
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.udp_bytes self.now }
+    {
+        let mut out = Vec::new();
+        push2(&mut out, self.source_port);
+        push2(&mut out, self.destination_port);
+        push2(&mut out, self.length);
+        push2(&mut out, self.checksum);
+        out
+    }
+
+    /// The checksum over the pseudo-header of IPv4, the header and the payload, as RFC 768 and RFC 1071 define it; a
+    /// sum of 0 is sent as 0xffff. A payload that doesn't fit in the length field is refused.
+    pub fn calc_checksum_ipv4_raw(&self, source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Result<u16, ValueTooBigError>
+        ensures { result ≡ specs.udp_checksum_ipv4 self.now source destination payload.now }
+    {
+        if 65527 < payload.len() {
+            return Err(ValueTooBigError { actual: payload.len(), max_allowed: 65527 });
+        }
+        let mut pseudo = Vec::new();
+        push_all(&mut pseudo, &source);
+        push_all(&mut pseudo, &destination);
+        push2(&mut pseudo, 17);
+        push2(&mut pseudo, self.length);
+        push2(&mut pseudo, self.source_port);
+        push2(&mut pseudo, self.destination_port);
+        push2(&mut pseudo, self.length);
+        push_all(&mut pseudo, payload);
+        Ok(specs_no_zero(65535 - data(&pseudo)))
+    }
+
+    /// The same with the pseudo-header of IPv6
+    pub fn calc_checksum_ipv6_raw(&self, source: [u8; 16], destination: [u8; 16], payload: &[u8]) -> Result<u16, ValueTooBigError>
+        ensures { result ≡ specs.udp_checksum_ipv6 self.now source destination payload.now }
+    {
+        if 4294967287 < payload.len() {
+            return Err(ValueTooBigError { actual: payload.len(), max_allowed: 4294967287 });
+        }
+        let mut pseudo = Vec::new();
+        push_all(&mut pseudo, &source);
+        push_all(&mut pseudo, &destination);
+        push2(&mut pseudo, 17);
+        push2(&mut pseudo, self.length);
+        push2(&mut pseudo, self.source_port);
+        push2(&mut pseudo, self.destination_port);
+        push2(&mut pseudo, self.length);
+        push_all(&mut pseudo, payload);
+        Ok(specs_no_zero(65535 - data(&pseudo)))
+    }
+}
+
+/// A checksum of 0 means "none" in UDP, so 0 is sent as 0xffff.
+fn specs_no_zero(c: u16) -> u16
+    ensures { result ≡ specs.no_zero c }
+{
+    if c == 0 { 65535 } else { c }
+}
+
+// ---- TCP (RFC 9293)
+
+/// The options of a TCP header: `len` bytes of `buf`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct TcpOptions {
+    pub len: u8,
+    pub buf: [u8; 40],
+}
+
+impl Model for TcpOptions {
+    ghost Value = { specs.Options };
+    ghost TcpOptions = { λ len buf. record { len = len; buf = buf } };
+}
+
+/// A TCP header
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct TcpHeader {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub sequence_number: u32,
+    pub acknowledgment_number: u32,
+    pub ns: bool,
+    pub fin: bool,
+    pub syn: bool,
+    pub rst: bool,
+    pub psh: bool,
+    pub ack: bool,
+    pub urg: bool,
+    pub ece: bool,
+    pub cwr: bool,
+    pub window_size: u16,
+    pub checksum: u16,
+    pub urgent_pointer: u16,
+    pub options: TcpOptions,
+}
+
+impl Model for TcpHeader {
+    ghost Value = { specs.TcpHeader };
+    ghost TcpHeader = { λ source_port destination_port sequence_number acknowledgment_number ns fin syn rst psh ack urg ece cwr window_size checksum urgent_pointer options. record { source_port = source_port; destination_port = destination_port; sequence_number = sequence_number; acknowledgment_number = acknowledgment_number; ns = ns; fin = fin; syn = syn; rst = rst; psh = psh; ack = ack; urg = urg; ece = ece; cwr = cwr; window_size = window_size; checksum = checksum; urgent_pointer = urgent_pointer; options = options } };
+}
+
+impl TcpHeader {
+    pub const MIN_LEN: usize = 20;
+
+    /// The header at the start of the slice, with its options, and the rest
+    pub fn from_slice(slice: &[u8]) -> Result<(TcpHeader, &[u8]), TcpHeaderSliceError>
+        ensures { result ≡ specs.tcp slice.now }
+        ensures fits { (r : specs.TcpHeader × specs.Rest) → result ≡ Ok r → length r.1.now ≤ length slice.now }
+    {
+        if slice.len() < 20 {
+            return Err(TcpHeaderSliceError::Len(LenError { required_len: 20, len: slice.len(), len_source: LenSource::Slice, layer: Layer::TcpHeader, layer_start_offset: 0 }));
+        }
+        let data_offset = slice[12] / 16;
+        if data_offset < 5 {
+            return Err(TcpHeaderSliceError::Content(TcpHeaderError::DataOffsetTooSmall(data_offset)));
+        }
+        let header_len = data_offset as usize * 4;
+        if slice.len() < header_len {
+            return Err(TcpHeaderSliceError::Len(LenError { required_len: header_len, len: slice.len(), len_source: LenSource::Slice, layer: Layer::TcpHeader, layer_start_offset: 0 }));
+        }
+        let flags = slice[13];
+        let header = TcpHeader {
+            source_port: be16(slice, 0),
+            destination_port: be16(slice, 2),
+            sequence_number: be32(slice, 4),
+            acknowledgment_number: be32(slice, 8),
+            ns: bit(slice[12], 0),
+            fin: bit(flags, 0),
+            syn: bit(flags, 1),
+            rst: bit(flags, 2),
+            psh: bit(flags, 3),
+            ack: bit(flags, 4),
+            urg: bit(flags, 5),
+            ece: bit(flags, 6),
+            cwr: bit(flags, 7),
+            window_size: be16(slice, 14),
+            checksum: be16(slice, 16),
+            urgent_pointer: be16(slice, 18),
+            options: TcpOptions { len: (header_len - 20) as u8, buf: options_at(slice, 20, header_len - 20) },
+        };
+        Ok((header, &slice[header_len..]))
+    }
+
+    /// The length of the header with its options, in bytes
+    pub fn header_len(&self) -> usize
+        ensures { result ≡ 20 + self.now.options.len }
+    {
+        20 + self.options.len as usize
+    }
+
+    /// The bytes of the header, with its options
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.tcp_bytes self.now }
+    {
+        let mut out = Vec::new();
+        push2(&mut out, self.source_port);
+        push2(&mut out, self.destination_port);
+        push4(&mut out, self.sequence_number);
+        push4(&mut out, self.acknowledgment_number);
+        out.push(((20 + self.options.len as u16) / 4 % 16) as u8 * 16 + flag(self.ns, 1));
+        out.push(flag(self.fin, 1) + flag(self.syn, 2) + flag(self.rst, 4) + flag(self.psh, 8)
+            + flag(self.ack, 16) + flag(self.urg, 32) + flag(self.ece, 64) + flag(self.cwr, 128));
+        push2(&mut out, self.window_size);
+        push2(&mut out, self.checksum);
+        push2(&mut out, self.urgent_pointer);
+        push_first(&mut out, &self.options.buf, self.options.len);
+        out
+    }
+
+    /// The checksum over the pseudo-header of IPv4, the header with its options and the payload, as RFC 9293 and
+    /// RFC 1071 define it. A segment that doesn't fit in the pseudo-header's length is refused.
+    pub fn calc_checksum_ipv4_raw(&self, source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Result<u16, ValueTooBigError>
+        ensures { result ≡ specs.tcp_checksum_ipv4 self.now source destination payload.now }
+    {
+        let header_len = 20 + self.options.len as usize;
+        if 65535 - header_len < payload.len() {
+            return Err(ValueTooBigError { actual: payload.len(), max_allowed: 65535 - header_len });
+        }
+        let mut zeroed = *self;
+        zeroed.checksum = 0;
+        let mut pseudo = Vec::new();
+        push_all(&mut pseudo, &source);
+        push_all(&mut pseudo, &destination);
+        push2(&mut pseudo, 6);
+        push2(&mut pseudo, (header_len + payload.len()) as u16);
+        let header = zeroed.to_bytes();
+        push_all(&mut pseudo, &header);
+        push_all(&mut pseudo, payload);
+        Ok(65535 - data(&pseudo))
+    }
+
+    /// The checksum over the pseudo-header of IPv6, the header with its options and the payload, as RFC 8200,
+    /// section 8.1, RFC 9293 and RFC 1071 define it. A segment longer than the 32-bit length is refused.
+    pub fn calc_checksum_ipv6_raw(&self, source: [u8; 16], destination: [u8; 16], payload: &[u8]) -> Result<u16, ValueTooBigError>
+        ensures { result ≡ specs.tcp_checksum_ipv6 self.now source destination payload.now }
+    {
+        let header_len = 20 + self.options.len as usize;
+        if 4294967295 - header_len < payload.len() {
+            return Err(ValueTooBigError { actual: payload.len(), max_allowed: 4294967295 - header_len });
+        }
+        let mut zeroed = *self;
+        zeroed.checksum = 0;
+        let mut pseudo = Vec::new();
+        push_all(&mut pseudo, &source);
+        push_all(&mut pseudo, &destination);
+        push4(&mut pseudo, (header_len + payload.len()) as u32);
+        push2(&mut pseudo, 6);
+        let header = zeroed.to_bytes();
+        push_all(&mut pseudo, &header);
+        push_all(&mut pseudo, payload);
+        Ok(65535 - data(&pseudo))
+    }
+}
+
+// ---- ICMPv4 (RFC 792) and ICMPv6 (RFC 4443)
+
+/// The first 8 bytes of an ICMP message: its type, code, checksum, and the 4 bytes that depend on the type, as the
+/// crate's `Icmpv4Slice` and `Icmpv6Slice` give them
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct IcmpHeader {
+    pub type_u8: u8,
+    pub code_u8: u8,
+    pub checksum: u16,
+    pub bytes5to8: [u8; 4],
+}
+
+impl Model for IcmpHeader {
+    ghost Value = { specs.IcmpHeader };
+    ghost IcmpHeader = { λ type_u8 code_u8 checksum bytes5to8. record { type_u8 = type_u8; code_u8 = code_u8; checksum = checksum; bytes5to8 = bytes5to8 } };
+}
+
+impl IcmpHeader {
+    /// An ICMPv4 message that fills the slice: its header and its payload. A timestamp or timestamp reply (type 13
+    /// or 14 with code 0) has to be exactly 20 bytes, and its payload, as the crate's `payload()`, starts after them.
+    pub fn from_icmpv4_slice(slice: &[u8]) -> Result<(IcmpHeader, &[u8]), LenError>
+        ensures { result ≡ specs.icmpv4 slice.now }
+        ensures fits { (r : specs.IcmpHeader × specs.Rest) → result ≡ Ok r → length r.1.now ≤ length slice.now }
+    {
+        if slice.len() < 8 {
+            return Err(LenError { required_len: 8, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Icmpv4, layer_start_offset: 0 });
+        }
+        if slice[0] == 13 && slice[1] == 0 && slice.len() != 20 {
+            return Err(LenError { required_len: 20, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Icmpv4Timestamp, layer_start_offset: 0 });
+        }
+        if slice[0] == 14 && slice[1] == 0 && slice.len() != 20 {
+            return Err(LenError { required_len: 20, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Icmpv4TimestampReply, layer_start_offset: 0 });
+        }
+        let header_len = if (slice[0] == 13 || slice[0] == 14) && slice[1] == 0 { 20 } else { 8 };
+        Ok((IcmpHeader { type_u8: slice[0], code_u8: slice[1], checksum: be16(slice, 2), bytes5to8: four(slice, 4) }, &slice[header_len..]))
+    }
+
+    /// An ICMPv6 message that fills the slice, of at most 2^32 - 1 bytes: its header and its payload
+    pub fn from_icmpv6_slice(slice: &[u8]) -> Result<(IcmpHeader, &[u8]), LenError>
+        ensures { result ≡ specs.icmpv6 slice.now }
+        ensures fits { (r : specs.IcmpHeader × specs.Rest) → result ≡ Ok r → length r.1.now ≤ length slice.now }
+    {
+        if slice.len() < 8 {
+            return Err(LenError { required_len: 8, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Icmpv6, layer_start_offset: 0 });
+        }
+        if slice.len() > 4294967295 {
+            return Err(LenError { required_len: 4294967295, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Icmpv6, layer_start_offset: 0 });
+        }
+        Ok((IcmpHeader { type_u8: slice[0], code_u8: slice[1], checksum: be16(slice, 2), bytes5to8: four(slice, 4) }, &slice[8..]))
+    }
+
+    /// The 8 bytes of the header
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.icmp_bytes self.now }
+    {
+        let mut out = Vec::new();
+        out.push(self.type_u8);
+        out.push(self.code_u8);
+        push2(&mut out, self.checksum);
+        push_all(&mut out, &self.bytes5to8);
+        out
+    }
+
+    /// The ICMPv4 checksum: RFC 1071 over the header, with its checksum as 0, and the payload
+    pub fn calc_icmpv4_checksum(&self, payload: &[u8]) -> u16
+        ensures { result ≡ specs.icmpv4_checksum self.now payload.now }
+    {
+        let mut zeroed = *self;
+        zeroed.checksum = 0;
+        let mut all = zeroed.to_bytes();
+        push_all(&mut all, payload);
+        65535 - data(&all)
+    }
+
+    /// The ICMPv6 checksum, with the pseudo-header of RFC 8200, section 8.1, and the protocol 58. A message longer
+    /// than the 32-bit length is refused.
+    pub fn calc_icmpv6_checksum(&self, source: [u8; 16], destination: [u8; 16], payload: &[u8]) -> Result<u16, ValueTooBigError>
+        ensures { result ≡ specs.icmpv6_checksum self.now source destination payload.now }
+    {
+        if 4294967287 < payload.len() {
+            return Err(ValueTooBigError { actual: payload.len(), max_allowed: 4294967287 });
+        }
+        let mut zeroed = *self;
+        zeroed.checksum = 0;
+        let mut all = Vec::new();
+        push_all(&mut all, &source);
+        push_all(&mut all, &destination);
+        push2(&mut all, 58);
+        push4(&mut all, (8 + payload.len()) as u32);
+        let header = zeroed.to_bytes();
+        push_all(&mut all, &header);
+        push_all(&mut all, payload);
+        Ok(65535 - data(&all))
+    }
+}
+
+// ---- IP packets: the header, its extensions, and a payload within the lengths that the header gives
+
+/// Why an IP authentication header could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum IpAuthHeaderSliceError {
+    Len(LenError),
+    Content(IpAuthHeaderError),
+}
+
+/// Why an IPv4 packet could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv4SliceError {
+    Len(LenError),
+    Header(Ipv4HeaderError),
+    Exts(IpAuthHeaderError),
+}
+
+/// Why an IPv6 packet could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Ipv6SliceError {
+    Len(LenError),
+    Header(Ipv6HeaderError),
+    Exts(Ipv6ExtsHeaderError),
+}
+
+/// What the crate's `IpPayloadSlice` says besides the payload: the protocol of the payload, whether the packet is a
+/// fragment, and where the payload's length came from
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct IpPayloadInfo {
+    pub ip_number: u8,
+    pub fragmented: bool,
+    pub len_source: LenSource,
+}
+
+impl Model for IpPayloadInfo {
+    ghost Value = { specs.IpPayload };
+    ghost IpPayloadInfo = { λ ip_number fragmented len_source. record { ip_number = ip_number; fragmented = fragmented; len_source = len_source } };
+}
+
+/// An authentication header (RFC 4302) at the start of the slice: its length and the next header
+fn ip_auth(s: &[u8]) -> Result<(usize, u8), IpAuthHeaderSliceError>
+    ensures { result ≡ specs.ip_auth s.now }
+{
+    if s.len() < 12 {
+        return Err(IpAuthHeaderSliceError::Len(LenError { required_len: 12, len: s.len(), len_source: LenSource::Slice, layer: Layer::IpAuthHeader, layer_start_offset: 0 }));
+    }
+    if s[1] < 1 {
+        return Err(IpAuthHeaderSliceError::Content(IpAuthHeaderError::ZeroPayloadLen));
+    }
+    let len = (s[1] as usize + 2) * 4;
+    if s.len() < len {
+        return Err(IpAuthHeaderSliceError::Len(LenError { required_len: len, len: s.len(), len_source: LenSource::Slice, layer: Layer::IpAuthHeader, layer_start_offset: 0 }));
+    }
+    Ok((len, s[0]))
+}
+
+/// An IPv4 packet at the start of the slice, as the crate's `Ipv4Slice::from_slice` reads it: the header, what
+/// its payload is, and the payload, cut to the header's total length and after an authentication header if there is
+/// one. A total length below the header's or beyond the slice is refused.
+pub fn from_ipv4_slice(slice: &[u8]) -> Result<(Ipv4Header, IpPayloadInfo, &[u8]), Ipv4SliceError>
+    ensures { result ≡ specs.ipv4_packet slice.now }
+    ensures fits { (r : specs.Ipv4Header × specs.IpPayload × specs.Rest) → result ≡ Ok r → (length r.2.now ≤ r.0.total_len) × (r.0.total_len ≤ length slice.now) }
+    ensures offset { (e : specs.LenError) → result ≡ Err (types.Len e) → e.layer_start_offset ≤ length slice.now }
+{
+    let (header, rest) = match Ipv4Header::from_slice(slice) {
+        Ok(x) => x,
+        Err(Ipv4HeaderSliceError::Len(e)) => return Err(Ipv4SliceError::Len(e)),
+        Err(Ipv4HeaderSliceError::Content(c)) => return Err(Ipv4SliceError::Header(c)),
+    };
+    let total_len = header.total_len as usize;
+    let header_len = header.header_len();
+    if total_len < header_len {
+        return Err(Ipv4SliceError::Len(LenError { required_len: header_len, len: total_len, len_source: LenSource::Ipv4HeaderTotalLen, layer: Layer::Ipv4Packet, layer_start_offset: 0 }));
+    }
+    let payload_len = total_len - header_len;
+    if rest.len() < payload_len {
+        return Err(Ipv4SliceError::Len(LenError { required_len: total_len, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Ipv4Packet, layer_start_offset: 0 }));
+    }
+    let payload = &rest[..payload_len];
+    let fragmented = header.more_fragments || header.fragment_offset != 0;
+    if header.protocol != 51 {
+        return Ok((header, IpPayloadInfo { ip_number: header.protocol, fragmented, len_source: LenSource::Ipv4HeaderTotalLen }, payload));
+    }
+    match ip_auth(payload) {
+        Ok((len, next)) => Ok((header, IpPayloadInfo { ip_number: next, fragmented, len_source: LenSource::Ipv4HeaderTotalLen }, &payload[len..])),
+        Err(IpAuthHeaderSliceError::Len(e)) => Err(Ipv4SliceError::Len(LenError { required_len: e.required_len, len: e.len, len_source: LenSource::Ipv4HeaderTotalLen, layer: e.layer, layer_start_offset: e.layer_start_offset + header_len })),
+        Err(IpAuthHeaderSliceError::Content(c)) => Err(Ipv4SliceError::Exts(c)),
+    }
+}
+
+/// The extension headers and the rest of an IPv6 payload
+fn ipv6_payload(header: Ipv6Header, payload: &[u8], len_source: LenSource, real: bool) -> Result<(Ipv6Header, Ipv6ExtensionsSlice, IpPayloadInfo, &[u8]), Ipv6SliceError>
+    ensures { result ≡ specs.ipv6_payload header payload.now len_source real }
+    ensures fits { (r : specs.Ipv6Header × specs.Ipv6Extensions × specs.IpPayload × specs.Rest) → result ≡ Ok r → r.1.len + length r.3.now ≤ length payload.now }
+    ensures offset { (e : specs.LenError) → result ≡ Err (types.Len e) → e.layer_start_offset ≤ 40 + length payload.now }
+{
+    match Ipv6ExtensionsSlice::from_slice(header.next_header, payload) {
+        Ok((exts, next, rest)) => Ok((header, exts, IpPayloadInfo { ip_number: next, fragmented: exts.fragmented, len_source }, rest)),
+        Err(Ipv6ExtsHeaderSliceError::Len(e)) => Err(Ipv6SliceError::Len(LenError { required_len: e.required_len, len: e.len, len_source: if real { len_source } else { LenSource::Ipv6HeaderPayloadLen }, layer: e.layer, layer_start_offset: e.layer_start_offset + 40 })),
+        Err(Ipv6ExtsHeaderSliceError::Content(c)) => Err(Ipv6SliceError::Exts(c)),
+    }
+}
+
+/// An IPv6 packet at the start of the slice, as the crate's `Ipv6Slice::from_slice` reads it: the header, its
+/// extension headers, what the payload is, and the payload, cut to the header's payload length. A payload length of
+/// 0 with more bytes after the header means the rest of the slice, as for a jumbogram.
+pub fn from_ipv6_slice(slice: &[u8]) -> Result<(Ipv6Header, Ipv6ExtensionsSlice, IpPayloadInfo, &[u8]), Ipv6SliceError>
+    ensures { result ≡ specs.ipv6_packet slice.now }
+{
+    ipv6_slice_as(slice, false)
+}
+
+/// The same, where a length error in the extension headers takes its source from where the payload's length came
+/// from if `real`, as the crate's `IpHeaders::from_ipv6_slice` does, or else always from the header's payload length
+fn ipv6_slice_as(slice: &[u8], real: bool) -> Result<(Ipv6Header, Ipv6ExtensionsSlice, IpPayloadInfo, &[u8]), Ipv6SliceError>
+    ensures { result ≡ specs.ipv6_packet_as real slice.now }
+    ensures fits { (r : specs.Ipv6Header × specs.Ipv6Extensions × specs.IpPayload × specs.Rest) → result ≡ Ok r → 40 + r.1.len + length r.3.now ≤ length slice.now }
+    ensures offset { (e : specs.LenError) → result ≡ Err (types.Len e) → e.layer_start_offset ≤ length slice.now }
+{
+    let (header, rest) = match Ipv6Header::from_slice(slice) {
+        Ok(x) => x,
+        Err(Ipv6HeaderSliceError::Len(e)) => return Err(Ipv6SliceError::Len(e)),
+        Err(Ipv6HeaderSliceError::Content(c)) => return Err(Ipv6SliceError::Header(c)),
+    };
+    let payload_len = header.payload_length as usize;
+    if payload_len == 0 && slice.len() > 40 {
+        return ipv6_payload(header, rest, LenSource::Slice, real);
+    }
+    if rest.len() < payload_len {
+        return Err(Ipv6SliceError::Len(LenError { required_len: payload_len + 40, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Ipv6Packet, layer_start_offset: 0 }));
+    }
+    ipv6_payload(header, &rest[..payload_len], LenSource::Ipv6HeaderPayloadLen, real)
+}
+
+// ---- ARP (RFC 826)
+
+/// The bytes `a..b`
+fn copy_at(s: &[u8], a: usize, b: usize) -> Vec<u8>
+    requires { (a ≤ b) × (b ≤ length s.now) }
+    ensures { result ≡ specs.window s.now a b }
+{
+    let mut out = Vec::new();
+    push_all(&mut out, &s[a..b]);
+    out
+}
+
+/// An ARP packet: the hardware and protocol types, the operation, and the addresses of sender and target. The
+/// hardware addresses have one length and the protocol addresses another, each given in the packet in one byte.
+#[derive(Drop)]
+pub struct ArpPacket {
+    pub hw_addr_type: u16,
+    pub proto_addr_type: u16,
+    pub operation: u16,
+    pub sender_hw_addr: Vec<u8>,
+    pub sender_protocol_addr: Vec<u8>,
+    pub target_hw_addr: Vec<u8>,
+    pub target_protocol_addr: Vec<u8>,
+}
+
+impl Model for ArpPacket {
+    ghost Value = { specs.ArpPacket };
+    ghost ArpPacket = { λ hw_addr_type proto_addr_type operation sender_hw_addr sender_protocol_addr target_hw_addr target_protocol_addr. record { hw_addr_type = hw_addr_type; proto_addr_type = proto_addr_type; operation = operation; sender_hw_addr = sender_hw_addr; sender_protocol_addr = sender_protocol_addr; target_hw_addr = target_hw_addr; target_protocol_addr = target_protocol_addr } };
+}
+
+impl ArpPacket {
+    /// The packet at the start of the slice: 8 bytes, then the four addresses, whose lengths the bytes 4 and 5 give
+    pub fn from_slice(slice: &[u8]) -> Result<ArpPacket, LenError>
+        ensures { result ≡ specs.arp slice.now }
+        ensures fits { (p : specs.ArpPacket) → result ≡ Ok p → specs.arp_len p ≤ length slice.now }
+    {
+        if slice.len() < 8 {
+            return Err(LenError { required_len: 8, len: slice.len(), len_source: LenSource::Slice, layer: Layer::Arp, layer_start_offset: 0 });
+        }
+        let h = slice[4] as usize;
+        let p = slice[5] as usize;
+        let need = 8 + 2 * h + 2 * p;
+        if slice.len() < need {
+            return Err(LenError { required_len: need, len: slice.len(), len_source: LenSource::ArpAddrLengths, layer: Layer::Arp, layer_start_offset: 0 });
+        }
+        let sender_hw_addr = copy_at(slice, 8, 8 + h);
+        let sender_protocol_addr = copy_at(slice, 8 + h, 8 + h + p);
+        let target_hw_addr = copy_at(slice, 8 + h + p, 8 + 2 * h + p);
+        let target_protocol_addr = copy_at(slice, 8 + 2 * h + p, need);
+        Ok(ArpPacket { hw_addr_type: be16(slice, 0), proto_addr_type: be16(slice, 2), operation: be16(slice, 6), sender_hw_addr, sender_protocol_addr, target_hw_addr, target_protocol_addr })
+    }
+
+    /// The length of the packet in bytes, with the lengths of the addresses that `to_bytes` writes
+    pub fn packet_len(&self) -> usize
+        ensures { result ≡ specs.arp_len self.now }
+    {
+        8 + 2 * (self.sender_hw_addr.len() % 256) + 2 * (self.sender_protocol_addr.len() % 256)
+    }
+
+    /// The bytes of the packet. The lengths of the addresses are written as the low 8 bits of the sender's.
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ specs.arp_bytes self.now }
+    {
+        let mut out = Vec::new();
+        push2(&mut out, self.hw_addr_type);
+        push2(&mut out, self.proto_addr_type);
+        out.push((self.sender_hw_addr.len() % 256) as u8);
+        out.push((self.sender_protocol_addr.len() % 256) as u8);
+        push2(&mut out, self.operation);
+        push_all(&mut out, &self.sender_hw_addr);
+        push_all(&mut out, &self.sender_protocol_addr);
+        push_all(&mut out, &self.target_hw_addr);
+        push_all(&mut out, &self.target_protocol_addr);
+        out
+    }
+}
+
+// ---- Whole packets: the layers one after the other, each read by the parts above
+
+/// The IP version or the IPv4 header length, as the packet's first byte gives them, is wrong
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum IpHeaderError {
+    /// The version number, which is neither 4 nor 6
+    UnsupportedIpVersion(u8),
+    /// The IPv4 header length in 32-bit words, which is below 5
+    Ipv4HeaderLengthSmallerThanHeader(u8),
+}
+
+/// Why a packet could not be read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum SliceError {
+    Len(LenError),
+    Ip(IpHeaderError),
+    Ipv4(Ipv4HeaderError),
+    Ipv6(Ipv6HeaderError),
+    Ipv4Exts(IpAuthHeaderError),
+    Ipv6Exts(Ipv6ExtsHeaderError),
+    Tcp(TcpHeaderError),
+}
+
+/// Where the layers of a packet lie in the slice that was read. The link header is the bytes `0..link_end`, the
+/// VLAN tags `link_end..net_start` (4 bytes each), the IP header with its extension headers or the ARP packet
+/// `net_start..net_end`, the transport header `net_end..transport_end`, and the payload
+/// `transport_end..payload_end`. A layer that is missing is empty. Bytes after `payload_end`, such as the padding of
+/// a short Ethernet frame, belong to none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Layout {
+    pub link_end: usize,
+    pub net_start: usize,
+    pub net_end: usize,
+    pub transport_end: usize,
+    pub payload_end: usize,
+}
+
+impl Model for Layout {
+    ghost Value = { specs.Layout };
+    ghost Layout = { λ link_end net_start net_end transport_end payload_end. record { link_end = link_end; net_start = net_start; net_end = net_end; transport_end = transport_end; payload_end = payload_end } };
+}
+
+/// The link layer: an Ethernet II header, or only the ether type of what follows
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum LinkSlice {
+    Ethernet2(Ethernet2Header),
+    EtherPayload(u16),
+}
+
+/// An IPv4 packet: its header, and what its payload is
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv4Slice {
+    pub header: Ipv4Header,
+    pub payload: IpPayloadInfo,
+}
+
+impl Model for Ipv4Slice {
+    ghost Value = { specs.Ipv4Slice };
+    ghost Ipv4Slice = { λ header payload. record { header = header; payload = payload } };
+}
+
+/// An IPv6 packet: its header, its extension headers, and what its payload is
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Ipv6Slice {
+    pub header: Ipv6Header,
+    pub exts: Ipv6ExtensionsSlice,
+    pub payload: IpPayloadInfo,
+}
+
+impl Model for Ipv6Slice {
+    ghost Value = { specs.Ipv6Slice };
+    ghost Ipv6Slice = { λ header exts payload. record { header = header; exts = exts; payload = payload } };
+}
+
+/// The net layer
+#[derive(Drop)]
+pub enum NetSlice {
+    Ipv4(Ipv4Slice),
+    Ipv6(Ipv6Slice),
+    Arp(ArpPacket),
+}
+
+/// The transport layer
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum TransportSlice {
+    Udp(UdpHeader),
+    Tcp(TcpHeader),
+    Icmpv4(IcmpHeader),
+    Icmpv6(IcmpHeader),
+}
+
+/// A packet read layer by layer, as the crate's `SlicedPacket`: the link layer, up to three VLAN tags, the net layer,
+/// the transport layer, and where each lies in the slice
+#[derive(Drop)]
+pub struct SlicedPacket {
+    pub link: Option<LinkSlice>,
+    pub vlans: Vec<SingleVlanHeader>,
+    pub net: Option<NetSlice>,
+    pub transport: Option<TransportSlice>,
+    pub layout: Layout,
+}
+
+impl Model for SlicedPacket {
+    ghost Value = { specs.SlicedPacket };
+    ghost SlicedPacket = { λ link vlans net transport layout. record { link = link; vlans = vlans; net = net; transport = transport; layout = layout } };
+}
+
+/// A packet read layer by layer, as the crate's `PacketHeaders`: as a `SlicedPacket`, but a UDP payload goes on to the
+/// end of the IP payload whatever the UDP length says, and the link layer is only ever an Ethernet II header
+#[derive(Drop)]
+pub struct PacketHeaders {
+    pub link: Option<Ethernet2Header>,
+    pub vlans: Vec<SingleVlanHeader>,
+    pub net: Option<NetSlice>,
+    pub transport: Option<TransportSlice>,
+    pub layout: Layout,
+}
+
+impl Model for PacketHeaders {
+    ghost Value = { specs.PacketHeaders };
+    ghost PacketHeaders = { λ link vlans net transport layout. record { link = link; vlans = vlans; net = net; transport = transport; layout = layout } };
+}
+
+/// The error of a layer that starts `a` bytes into the packet
+fn at(e: LenError, a: usize) -> LenError
+    requires { e.layer_start_offset + a < 18446744073709551616 }
+    ensures { result ≡ specs.at a e }
+{
+    LenError { required_len: e.required_len, len: e.len, len_source: e.len_source, layer: e.layer, layer_start_offset: e.layer_start_offset + a }
+}
+
+/// A length error of the transport layer: if the slice was too short, it was the IP payload, whose length came from
+/// `src`
+fn sourced(e: LenError, src: LenSource) -> LenError
+    ensures { result ≡ specs.sourced src e }
+{
+    match e.len_source {
+        LenSource::Slice => LenError { required_len: e.required_len, len: e.len, len_source: src, layer: e.layer, layer_start_offset: e.layer_start_offset },
+        _ => e,
+    }
+}
+
+/// A UDP header, as the crate's `UdpSlice::from_slice` reads it: the slice has to hold the length that the header
+/// gives, which has to be 0 or at least 8. With 0 the payload goes on to the end of the slice.
+fn udp_slice(slice: &[u8]) -> Result<UdpHeader, LenError>
+    ensures { result ≡ specs.udp_slice slice.now }
+    ensures fits { (h : specs.UdpHeader) → result ≡ Ok h → (8 ≤ length slice.now) × (h.length ≤ length slice.now) }
+{
+    if slice.len() < 8 {
+        return Err(LenError { required_len: 8, len: slice.len(), len_source: LenSource::Slice, layer: Layer::UdpHeader, layer_start_offset: 0 });
+    }
+    let len = be16(slice, 4) as usize;
+    if slice.len() < len {
+        return Err(LenError { required_len: len, len: slice.len(), len_source: LenSource::Slice, layer: Layer::UdpPayload, layer_start_offset: 0 });
+    }
+    if len != 0 && len < 8 {
+        return Err(LenError { required_len: 8, len, len_source: LenSource::UdpHeaderLen, layer: Layer::UdpHeader, layer_start_offset: 0 });
+    }
+    Ok(UdpHeader { source_port: be16(slice, 0), destination_port: be16(slice, 2), length: be16(slice, 4), checksum: be16(slice, 6) })
+}
+
+/// The packet as read so far
+fn finish(link: Option<LinkSlice>, vlans: Vec<SingleVlanHeader>, net: Option<NetSlice>, transport: Option<TransportSlice>, layout: Layout) -> SlicedPacket
+    ensures { result ≡ record { link = link; vlans = vlans; net = net; transport = transport; layout = layout } }
+{
+    SlicedPacket { link, vlans, net, transport, layout }
+}
+
+/// The transport layer in the bytes `a..b`, the payload of an IP packet whose header and extensions are `ns..a`
+fn transport_at(hd: bool, data: &[u8], link: Option<LinkSlice>, link_end: usize, vlans: Vec<SingleVlanHeader>, net: NetSlice, ns: usize, a: usize, b: usize, info: IpPayloadInfo) -> Result<SlicedPacket, SliceError>
+    requires { (a ≤ b) × (b ≤ length data.now) }
+    ensures { result ≡ specs.transport_at hd data.now link link_end vlans net ns a b info }
+{
+    let w = &data[a..b];
+    let none = Layout { link_end, net_start: ns, net_end: a, transport_end: a, payload_end: b };
+    if info.fragmented {
+        return Ok(finish(link, vlans, Some(net), None, none));
+    }
+    if info.ip_number == 17 {
+        if hd {
+            return match UdpHeader::from_slice(w) {
+                Ok((h, rest)) => Ok(finish(link, vlans, Some(net), Some(TransportSlice::Udp(h)), Layout { link_end, net_start: ns, net_end: a, transport_end: b - rest.len(), payload_end: b })),
+                Err(e) => Err(SliceError::Len(sourced(at(e, a), info.len_source))),
+            };
+        }
+        return match udp_slice(w) {
+            Ok(h) => {
+                let end = if h.length == 0 { b } else { a + h.length as usize };
+                Ok(finish(link, vlans, Some(net), Some(TransportSlice::Udp(h)), Layout { link_end, net_start: ns, net_end: a, transport_end: a + 8, payload_end: end }))
+            }
+            Err(e) => Err(SliceError::Len(sourced(at(e, a), info.len_source))),
+        };
+    }
+    if info.ip_number == 6 {
+        return match TcpHeader::from_slice(w) {
+            Ok((h, rest)) => Ok(finish(link, vlans, Some(net), Some(TransportSlice::Tcp(h)), Layout { link_end, net_start: ns, net_end: a, transport_end: b - rest.len(), payload_end: b })),
+            Err(TcpHeaderSliceError::Len(e)) => Err(SliceError::Len(sourced(at(e, a), info.len_source))),
+            Err(TcpHeaderSliceError::Content(c)) => Err(SliceError::Tcp(c)),
+        };
+    }
+    if info.ip_number == 1 {
+        return match IcmpHeader::from_icmpv4_slice(w) {
+            Ok((h, rest)) => Ok(finish(link, vlans, Some(net), Some(TransportSlice::Icmpv4(h)), Layout { link_end, net_start: ns, net_end: a, transport_end: b - rest.len(), payload_end: b })),
+            Err(e) => Err(SliceError::Len(sourced(at(e, a), info.len_source))),
+        };
+    }
+    if info.ip_number == 58 {
+        return match IcmpHeader::from_icmpv6_slice(w) {
+            Ok((h, rest)) => Ok(finish(link, vlans, Some(net), Some(TransportSlice::Icmpv6(h)), Layout { link_end, net_start: ns, net_end: a, transport_end: b - rest.len(), payload_end: b })),
+            Err(e) => Err(SliceError::Len(sourced(at(e, a), info.len_source))),
+        };
+    }
+    Ok(finish(link, vlans, Some(net), None, none))
+}
+
+/// An IPv4 packet in the bytes `a..b`
+fn ipv4_at(hd: bool, data: &[u8], link: Option<LinkSlice>, link_end: usize, vlans: Vec<SingleVlanHeader>, a: usize, b: usize) -> Result<SlicedPacket, SliceError>
+    requires { (a ≤ b) × (b ≤ length data.now) }
+    ensures { result ≡ specs.ipv4_at hd data.now link link_end vlans a b }
+{
+    match from_ipv4_slice(&data[a..b]) {
+        Ok((header, info, payload)) => {
+            let end = a + header.total_len as usize;
+            transport_at(hd, data, link, link_end, vlans, NetSlice::Ipv4(Ipv4Slice { header, payload: info }), a, end - payload.len(), end, info)
+        }
+        Err(Ipv4SliceError::Len(e)) => Err(SliceError::Len(at(e, a))),
+        Err(Ipv4SliceError::Header(c)) => Err(SliceError::Ipv4(c)),
+        Err(Ipv4SliceError::Exts(c)) => Err(SliceError::Ipv4Exts(c)),
+    }
+}
+
+/// An IPv6 packet in the bytes `a..b`
+fn ipv6_at(hd: bool, data: &[u8], link: Option<LinkSlice>, link_end: usize, vlans: Vec<SingleVlanHeader>, a: usize, b: usize) -> Result<SlicedPacket, SliceError>
+    requires { (a ≤ b) × (b ≤ length data.now) }
+    ensures { result ≡ specs.ipv6_at hd data.now link link_end vlans a b }
+{
+    match ipv6_slice_as(&data[a..b], hd) {
+        Ok((header, exts, info, payload)) => {
+            let start = a + 40 + exts.len;
+            transport_at(hd, data, link, link_end, vlans, NetSlice::Ipv6(Ipv6Slice { header, exts, payload: info }), a, start, start + payload.len(), info)
+        }
+        Err(Ipv6SliceError::Len(e)) => Err(SliceError::Len(at(e, a))),
+        Err(Ipv6SliceError::Header(c)) => Err(SliceError::Ipv6(c)),
+        Err(Ipv6SliceError::Exts(c)) => Err(SliceError::Ipv6Exts(c)),
+    }
+}
+
+/// An ARP packet from byte `a` on
+fn arp_at(data: &[u8], link: Option<LinkSlice>, link_end: usize, vlans: Vec<SingleVlanHeader>, a: usize) -> Result<SlicedPacket, SliceError>
+    requires { a ≤ length data.now }
+    ensures { result ≡ specs.arp_at data.now link link_end vlans a }
+{
+    match ArpPacket::from_slice(&data[a..]) {
+        Ok(p) => {
+            let end = a + p.packet_len();
+            Ok(finish(link, vlans, Some(NetSlice::Arp(p)), None, Layout { link_end, net_start: a, net_end: end, transport_end: end, payload_end: end }))
+        }
+        Err(e) => Err(SliceError::Len(at(e, a))),
+    }
+}
+
+/// The net layer from byte `a` on, by the ether type
+fn net_at(hd: bool, data: &[u8], link: Option<LinkSlice>, link_end: usize, vlans: Vec<SingleVlanHeader>, a: usize, ether_type: u16) -> Result<SlicedPacket, SliceError>
+    requires { a ≤ length data.now }
+    ensures { result ≡ specs.net_at hd data.now link link_end vlans a ether_type }
+{
+    if ether_type == 0x0800 {
+        return ipv4_at(hd, data, link, link_end, vlans, a, data.len());
+    }
+    if ether_type == 0x86dd {
+        return ipv6_at(hd, data, link, link_end, vlans, a, data.len());
+    }
+    if ether_type == 0x0806 {
+        return arp_at(data, link, link_end, vlans, a);
+    }
+    let end = data.len();
+    Ok(finish(link, vlans, None, None, Layout { link_end, net_start: a, net_end: a, transport_end: a, payload_end: end }))
+}
+
+/// Whether the ether type is that of a VLAN tag: 802.1Q, 802.1ad, or the older 0x9100
+fn is_vlan(t: u16) -> bool
+    ensures { result ≡ specs.is_vlan t }
+{
+    t == 0x8100 || t == 0x88a8 || t == 0x9100
+}
+
+/// Up to three VLAN tags from byte `link_end` on, and then the net layer
+fn tags_at(hd: bool, data: &[u8], link: Option<LinkSlice>, link_end: usize, ether_type: u16) -> Result<SlicedPacket, SliceError>
+    requires { link_end ≤ length data.now }
+    ensures { result ≡ specs.tags 3 hd data.now link link_end [] link_end ether_type }
+{
+    let mut vlans = Vec::new();
+    let mut a = link_end;
+    let mut et = ether_type;
+    'tags: while vlans.len() < 3 && is_vlan(et) {
+        match SingleVlanHeader::from_slice(&data[a..]) {
+            Ok((v, _)) => {
+                a = a + 4;
+                et = v.ether_type;
+                vlans.push(v);
+            }
+            Err(e) => return Err(SliceError::Len(at(e, a))),
+        }
+    }
+    net_at(hd, data, link, link_end, vlans, a, et)
+}
+
+/// An IP packet at the start of the slice, by its version
+fn ip_at(hd: bool, data: &[u8]) -> Result<SlicedPacket, SliceError>
+    ensures { result ≡ specs.ip_at hd data.now }
+{
+    if data.len() == 0 {
+        return Err(SliceError::Len(LenError { required_len: 1, len: 0, len_source: LenSource::Slice, layer: Layer::IpHeader, layer_start_offset: 0 }));
+    }
+    let version = data[0] / 16;
+    if version == 4 {
+        if hd && data.len() < 20 {
+            return Err(SliceError::Len(LenError { required_len: 20, len: data.len(), len_source: LenSource::Slice, layer: Layer::Ipv4Header, layer_start_offset: 0 }));
+        }
+        let ihl = data[0] % 16;
+        if ihl < 5 {
+            return Err(SliceError::Ip(IpHeaderError::Ipv4HeaderLengthSmallerThanHeader(ihl)));
+        }
+        let header_len = ihl as usize * 4;
+        if data.len() < header_len {
+            return Err(SliceError::Len(LenError { required_len: header_len, len: data.len(), len_source: LenSource::Slice, layer: Layer::Ipv4Header, layer_start_offset: 0 }));
+        }
+        return ipv4_at(hd, data, None, 0, Vec::new(), 0, data.len());
+    }
+    if version == 6 {
+        return ipv6_at(hd, data, None, 0, Vec::new(), 0, data.len());
+    }
+    Err(SliceError::Ip(IpHeaderError::UnsupportedIpVersion(version)))
+}
+
+/// An Ethernet II frame
+fn ethernet_at(hd: bool, data: &[u8]) -> Result<SlicedPacket, SliceError>
+    ensures { result ≡ specs.ethernet_at hd data.now }
+{
+    match Ethernet2Header::from_slice(data) {
+        Ok((h, _)) => tags_at(hd, data, Some(LinkSlice::Ethernet2(h)), 14, h.ether_type),
+        Err(e) => Err(SliceError::Len(e)),
+    }
+}
+
+impl SlicedPacket {
+    /// An Ethernet II frame: its header, VLAN tags, IP or ARP, and UDP, TCP, ICMPv4 or ICMPv6, as far as they are
+    /// there. An ether type or IP protocol that isn't one of these ends the reading, and so does a fragment.
+    pub fn from_ethernet(data: &[u8]) -> Result<SlicedPacket, SliceError>
+        ensures { result ≡ specs.ethernet_at false data.now }
+    {
+        ethernet_at(false, data)
+    }
+
+    /// The same without the Ethernet header: the slice is what follows a header with the given ether type
+    pub fn from_ether_type(ether_type: u16, data: &[u8]) -> Result<SlicedPacket, SliceError>
+        ensures { result ≡ specs.tags 3 false data.now (Some (types.EtherPayload ether_type)) 0 [] 0 ether_type }
+    {
+        tags_at(false, data, Some(LinkSlice::EtherPayload(ether_type)), 0, ether_type)
+    }
+
+    /// An IPv4 or IPv6 packet, by the version in its first byte, and what it carries
+    pub fn from_ip(data: &[u8]) -> Result<SlicedPacket, SliceError>
+        ensures { result ≡ specs.ip_at false data.now }
+    {
+        ip_at(false, data)
+    }
+}
+
+fn to_headers(p: SlicedPacket) -> PacketHeaders
+    ensures { result ≡ specs.to_headers p }
+{
+    let link = match p.link {
+        Some(LinkSlice::Ethernet2(h)) => Some(h),
+        _ => None,
+    };
+    PacketHeaders { link, vlans: p.vlans, net: p.net, transport: p.transport, layout: p.layout }
+}
+
+fn headers(r: Result<SlicedPacket, SliceError>) -> Result<PacketHeaders, SliceError>
+    ensures { result ≡ specs.headers r }
+{
+    match r {
+        Ok(p) => Ok(to_headers(p)),
+        Err(e) => Err(e),
+    }
+}
+
+impl PacketHeaders {
+    /// An Ethernet II frame, as `SlicedPacket::from_ethernet` reads it except for the UDP payload
+    pub fn from_ethernet_slice(data: &[u8]) -> Result<PacketHeaders, SliceError>
+        ensures { result ≡ specs.headers (specs.ethernet_at true data.now) }
+    {
+        headers(ethernet_at(true, data))
+    }
+
+    /// What follows a header with the given ether type
+    pub fn from_ether_type(ether_type: u16, data: &[u8]) -> Result<PacketHeaders, SliceError>
+        ensures { result ≡ specs.headers (specs.tags 3 true data.now None 0 [] 0 ether_type) }
+    {
+        headers(tags_at(true, data, None, 0, ether_type))
+    }
+
+    /// An IPv4 or IPv6 packet. A slice of fewer than 20 bytes is too short for IPv4 before its header length is
+    /// looked at.
+    pub fn from_ip_slice(data: &[u8]) -> Result<PacketHeaders, SliceError>
+        ensures { result ≡ specs.headers (specs.ip_at true data.now) }
+    {
+        headers(ip_at(true, data))
+    }
+}

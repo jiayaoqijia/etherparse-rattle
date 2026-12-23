@@ -1,0 +1,22 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Reading what was written: the bytes of a header, followed by anything, read back as that header and the rest.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, false, length, ltb, take, true, ℕ,
+    ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌++◌, ◌≡◌, ◌≤◌
+from Rattle.etherparse.specs use UdpHeader, udp, udp_bytes, rest
+from std.Path use ap, refl
+
+-- A 16-bit number written as two bytes is read back
+pub be2-back : (v : ℕ) → v < 65536 → 256 * (v / 256) + v % 256 ≡ v
+be2-back v small = omega
+
+-- What `UdpHeader::to_bytes` writes, followed by any bytes, `UdpHeader::from_slice` reads back as the same header
+pub udp-round-trip : (h : UdpHeader) (r : List ℕ) → h.source_port < 65536 → h.destination_port < 65536 →
+  h.length < 65536 → h.checksum < 65536 → udp (udp_bytes h ++ r) ≡ Ok (h, rest r)
+udp-round-trip h r a b c d =
+  let n : ltb (suc (suc (suc (suc (suc (suc (suc (suc (length r))))))))) 8 ≡ false = grind in
+  rw (n, be2-back h.source_port a, be2-back h.destination_port b, be2-back h.length c, be2-back h.checksum d) refl

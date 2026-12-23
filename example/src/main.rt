@@ -1,0 +1,96 @@
+// Copyright 2026 The etherparse-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Writes a UDP datagram in IPv6 behind Ethernet, reads it back whole and layer by layer, and checks the checksum;
+//! with proofs that the payload that `SlicedPacket` finds lies inside the frame, and that a UDP header that is written
+//! is read back the same, whatever follows it.
+
+#![targets("x86_64-linux")]
+
+use etherparse::{from_ipv6_slice, Ethernet2Header, Ipv6Header, SlicedPacket, UdpHeader};
+
+/// The header that `UdpHeader::from_slice` reads from what `to_bytes` wrote, followed by the payload: always the
+/// same header.
+#[total]
+pub fn reread(header: &UdpHeader, payload: &[u8]) -> UdpHeader
+    ensures { result ≡ header.now }
+{
+    let mut bytes = header.to_bytes();
+    for &b in payload {
+        bytes.push(b);
+    }
+    match UdpHeader::from_slice(&bytes) {
+        Ok((h, _)) => h,
+        Err(_) => UdpHeader { source_port: 0, destination_port: 0, length: 0, checksum: 0 },
+    }
+}
+
+/// Where the payload of an Ethernet frame lies, as `SlicedPacket` reads it: from the end of its last header to the end
+/// that its lengths give, which is never beyond the frame
+#[total]
+pub fn payload_range(frame: &[u8]) -> Option<(usize, usize)>
+    ensures { (r : ℕ × ℕ) → result ≡ Some r → (r.0 ≤ r.1) × (r.1 ≤ length frame.now) }
+{
+    match SlicedPacket::from_ethernet(frame) {
+        Ok(p) => Some((p.layout.transport_end, p.layout.payload_end)),
+        Err(_) => None,
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out: Vec<u8> = Vec::new();
+    for &x in b {
+        out.push(digits[(x / 16) as usize]);
+        out.push(digits[(x % 16) as usize]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[unconfined]
+fn main() {
+    let payload = b"hello, packets";
+    let source = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let destination = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let mut udp = UdpHeader { source_port: 5353, destination_port: 53, length: (8 + payload.len()) as u16, checksum: 0 };
+    udp.checksum = udp.calc_checksum_ipv6_raw(source, destination, payload).unwrap();
+    let ip = Ipv6Header {
+        traffic_class: 0,
+        flow_label: 0x12345,
+        payload_length: udp.length,
+        next_header: 17,
+        hop_limit: 64,
+        source,
+        destination,
+    };
+    let eth = Ethernet2Header { source: [2, 0, 0, 0, 0, 1], destination: [2, 0, 0, 0, 0, 2], ether_type: 0x86dd };
+
+    let mut frame = eth.to_bytes();
+    frame.extend_from_slice(&ip.to_bytes());
+    frame.extend_from_slice(&udp.to_bytes());
+    frame.extend_from_slice(payload);
+    println!("frame: {}", hex(&frame));
+
+    match payload_range(&frame) {
+        Some((a, b)) => println!("sliced: payload at bytes {}..{}: {}", a, b, String::from_utf8(frame[a..b].to_vec()).unwrap()),
+        None => println!("sliced: not a packet"),
+    }
+
+    let (e, after_eth) = Ethernet2Header::from_slice(&frame).unwrap();
+    println!("ethernet: ether type {:x}", e.ether_type);
+    let (h, exts, info, after_ip) = match from_ipv6_slice(after_eth) {
+        Ok(x) => x,
+        Err(_) => {
+            println!("not an IPv6 packet");
+            return;
+        }
+    };
+    println!("ipv6: hop limit {}, {} bytes of extensions, protocol {}", h.hop_limit, exts.len, info.ip_number);
+    let (u, data) = UdpHeader::from_slice(after_ip).unwrap();
+    println!("udp: {} -> {}, length {}", u.source_port, u.destination_port, u.length);
+    let sum = u.calc_checksum_ipv6_raw(h.source, h.destination, data).unwrap();
+    println!("checksum {:04x}, {}", u.checksum, if sum == u.checksum { "correct" } else { "wrong" });
+    println!("payload: {}", String::from_utf8(data.to_vec()).unwrap());
+    let again = reread(&u, data);
+    println!("read back: {}", if again == u { "the same header" } else { "another header" });
+}

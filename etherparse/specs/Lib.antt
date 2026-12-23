@@ -1,0 +1,753 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The headers of network packets: for each, its bytes on the wire as its standard lays them out, and what reading a
+-- header from the start of a slice gives, an error or the header and the rest, in the order in which the code checks.
+-- A slice is a list of bytes. Numbers on the wire are big-endian.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌++◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, replicate
+from Rattle.core.specs use RefValue
+from Rattle.core.specs.Numbers.Simd use u8, u32, map, zip_with
+from Rattle.etherparse.types use
+    LenSource, Layer, Slice, Ethernet2Header as Ethernet2Layer, VlanHeader as VlanLayer, Ipv4Header as Ipv4Layer,
+    Ipv6Header as Ipv6Layer, UdpHeader as UdpLayer, TcpHeader as TcpLayer,
+    Ipv6FragHeader as Ipv6FragLayer, Icmpv4, Icmpv4Timestamp, Ipv4Packet, Ipv6Packet, Ipv4HeaderTotalLen, Ipv6HeaderPayloadLen, Header, Exts,
+    IpAuthHeaderSliceError, Ipv4SliceError, Ipv6SliceError, Icmpv4TimestampReply, Icmpv6, IpAuthHeader as AuthLayer, Ipv6ExtHeader as ExtLayer,
+    Ipv4HeaderSliceError, Ipv6HeaderSliceError, TcpHeaderSliceError, ValueTooBigError, Ipv6ExtsHeaderSliceError,
+    IpAuth, ZeroPayloadLen, HopByHopNotAtStart,
+    ArpAddrLengths, UdpPayload as UdpPayloadLayer, UdpHeaderLen, TcpHeaderLen, IpHeader as IpHeaderLayer,
+    LinkSlice, NetSlice, TransportSlice, SliceError, Ethernet2, EtherPayload, Ipv4, Ipv6, Arp, Udp, Tcp,
+    Ip, Ipv4Exts, Ipv6Exts, UnsupportedIpVersion, Ipv4HeaderLengthSmallerThanHeader,
+    Len, Content, UnexpectedVersion, HeaderLengthSmallerThanHeader, DataOffsetTooSmall
+
+-- ---- Errors
+
+pub record LenError : Type 0 where
+  pub required_len : ℕ
+  pub len : ℕ
+  pub len_source : LenSource
+  pub layer : Layer
+  pub layer_start_offset : ℕ
+
+-- `need` bytes were needed of the slice `s`, for `layer`.
+abbrev pub too_short : ℕ → List ℕ → Layer → LenError
+too_short need s layer = record { required_len = need; len = length s; len_source = Slice; layer = layer; layer_start_offset = 0 }
+
+-- What follows a header in the slice, borrowed from it
+abbrev pub Rest : Type 0
+Rest = RefValue (List ℕ)
+
+abbrev pub rest : List ℕ → Rest
+rest s = record { now = s }
+
+-- The bytes a..b of a slice
+abbrev pub window : List ℕ → ℕ → ℕ → List ℕ
+window s a b = drop a (take b s)
+
+-- ---- Bytes
+
+abbrev pub be16 : List ℕ → ℕ → ℕ
+be16 s a = 256 * get_or s a 0 + get_or s (a + 1) 0
+
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 s a = 65536 * be16 s a + be16 s (a + 2)
+
+abbrev pub be2 : ℕ → List ℕ
+be2 v = [ v / 256, v % 256 ]
+
+abbrev pub be4 : ℕ → List ℕ
+be4 v = be2 (v / 65536) ++ be2 (v % 65536)
+
+-- Bit k of a byte, the lowest as bit 0
+abbrev pub bit : ℕ → ℕ → Bool
+bit v k = eqb (v / 2 ^ k % 2) 1
+
+-- ---- The Internet checksum (RFC 1071), from smoltcp/specs/Lib.antt of smoltcp-rattle at commit aa7bf33
+
+-- One's complement addition of two 16-bit numbers.
+abbrev pub add1 : ℕ → ℕ → ℕ
+add1 a b = cond (ltb 65535 (a + b)) (a + b - 65535) (a + b)
+
+-- The one's complement sum of the big-endian 16-bit words of the bytes, a last odd byte padded with zero. `high` is a
+-- byte that waits for the second byte of its word.
+abbrev pub fold : ℕ → Option ℕ → List ℕ → ℕ
+fold acc None [] = acc
+fold acc (Some h) [] = add1 acc (256 * h)
+fold acc None (x ∷ rest) = fold acc (Some x) rest
+fold acc (Some h) (x ∷ rest) = fold (add1 acc (256 * h + x)) None rest
+
+-- checksum::data, without the final complement.
+abbrev pub sum : List ℕ → ℕ
+sum m = fold 0 None m
+
+-- ---- The checksum with vectors: plain sums of the bytes, folded once at the end
+
+-- The weight of a byte at an even place, the high byte of its word, or at an odd one.
+abbrev pub weight : ℕ → ℕ
+weight p = cond (eqb p 0) 256 1
+
+abbrev pub flip : ℕ → ℕ
+flip p = cond (eqb p 0) 1 0
+
+-- The plain sum of the big-endian words of the bytes, the first byte at parity `p`.
+abbrev pub weights : ℕ → List ℕ → ℕ
+weights p [] = 0
+weights p (x ∷ rest) = x * weight p + weights (flip p) rest
+
+-- What the one's complement sum is of words whose plain sum is `t`.
+abbrev pub norm : ℕ → ℕ
+norm t = cond (eqb t 0) 0 ((t - 1) % 65535 + 1)
+
+-- The bytes as 32-bit lanes.
+abbrev pub widened : List ℕ → List ℕ
+widened b = map (λ x. u32.from_number (u8.to_number x)) b
+
+-- One step of the vector loop: the next 32 bytes, widened and added to the lanes.
+abbrev pub step : List ℕ → List ℕ → List ℕ
+step acc b = zip_with u32.add acc (widened b)
+
+-- The lanes after `c` blocks of 32 bytes.
+abbrev pub cols : ℕ → List ℕ → List ℕ
+cols zero m = replicate 32 0
+cols (suc c) m = step (cols c m) (take 32 (drop (32 * c) m))
+
+-- 0 means "no checksum" in UDP, so a checksum of 0 is sent as 0xffff.
+abbrev pub no_zero : ℕ → ℕ
+no_zero c = cond (eqb c 0) 65535 c
+
+-- The checksum of RFC 1071: the complement of the one's complement sum of the 16-bit words
+abbrev pub checksum : List ℕ → ℕ
+checksum m = 65535 - sum m
+
+-- ---- Options of IPv4 and TCP: `len` bytes of `buf`
+
+pub record Options : Type 0 where
+  pub len : ℕ
+  pub buf : List ℕ
+
+abbrev pub options_bytes : Options → List ℕ
+options_bytes o = take o.len o.buf
+
+-- The `n` bytes of options from `a` on, in 40 bytes of room
+abbrev pub options_from : List ℕ → ℕ → ℕ → Options
+options_from s a n = record { len = n; buf = take n (drop a s) ++ replicate (40 - n) 0 }
+
+-- ---- Ethernet II (IEEE 802.3, clause 3.2)
+
+pub record Ethernet2Header : Type 0 where
+  pub source : List ℕ
+  pub destination : List ℕ
+  pub ether_type : ℕ
+
+abbrev pub ethernet2_bytes : Ethernet2Header → List ℕ
+ethernet2_bytes h = h.destination ++ h.source ++ be2 h.ether_type
+
+abbrev pub ethernet2 : List ℕ → Result (Ethernet2Header × Rest) LenError
+ethernet2 s = cond (ltb (length s) 14) (Err (too_short 14 s Ethernet2Layer))
+  (Ok (record { source = take 6 (drop 6 s); destination = take 6 s; ether_type = be16 s 12 }, rest (drop 14 s)))
+
+-- ---- VLAN tag (IEEE 802.1Q)
+
+pub record SingleVlanHeader : Type 0 where
+  pub pcp : ℕ
+  pub drop_eligible_indicator : Bool
+  pub vlan_id : ℕ
+  pub ether_type : ℕ
+
+abbrev pub vlan_bytes : SingleVlanHeader → List ℕ
+vlan_bytes h = (h.pcp % 8 * 32 + cond h.drop_eligible_indicator 16 0 + h.vlan_id / 256 % 16) ∷ (h.vlan_id % 256) ∷ be2 h.ether_type
+
+abbrev pub vlan : List ℕ → Result (SingleVlanHeader × Rest) LenError
+vlan s = cond (ltb (length s) 4) (Err (too_short 4 s VlanLayer))
+  (Ok (record { pcp = get_or s 0 0 / 32; drop_eligible_indicator = bit (get_or s 0 0) 4; vlan_id = be16 s 0 % 4096;
+                ether_type = be16 s 2 }, rest (drop 4 s)))
+
+-- ---- IPv4 (RFC 791, section 3.1)
+
+pub record Ipv4Header : Type 0 where
+  pub dscp : ℕ
+  pub ecn : ℕ
+  pub total_len : ℕ
+  pub identification : ℕ
+  pub dont_fragment : Bool
+  pub more_fragments : Bool
+  pub fragment_offset : ℕ
+  pub time_to_live : ℕ
+  pub protocol : ℕ
+  pub header_checksum : ℕ
+  pub source : List ℕ
+  pub destination : List ℕ
+  pub options : Options
+
+abbrev pub ipv4_bytes : Ipv4Header → List ℕ
+ipv4_bytes h =
+  (64 + (20 + h.options.len) / 4 % 16) ∷ (h.dscp % 64 * 4 + h.ecn % 4) ∷ be2 h.total_len ++ be2 h.identification
+  ++ (cond h.dont_fragment 64 0 + cond h.more_fragments 32 0 + h.fragment_offset / 256 % 32) ∷ (h.fragment_offset % 256)
+  ∷ h.time_to_live ∷ h.protocol ∷ be2 h.header_checksum ++ h.source ++ h.destination ++ options_bytes h.options
+
+-- The fields of a header of `n` bytes at the start of `s`
+abbrev pub ipv4_fields : List ℕ → ℕ → Ipv4Header
+ipv4_fields s n = record {
+  dscp = get_or s 1 0 / 4; ecn = get_or s 1 0 % 4; total_len = be16 s 2; identification = be16 s 4;
+  dont_fragment = bit (get_or s 6 0) 6; more_fragments = bit (get_or s 6 0) 5; fragment_offset = be16 s 6 % 8192;
+  time_to_live = get_or s 8 0; protocol = get_or s 9 0; header_checksum = be16 s 10;
+  source = take 4 (drop 12 s); destination = take 4 (drop 16 s); options = options_from s 20 (n - 20) }
+
+abbrev pub ipv4 : List ℕ → Result (Ipv4Header × Rest) (Ipv4HeaderSliceError LenError)
+ipv4 s =
+  cond (ltb (length s) 20) (Err (Len (too_short 20 s Ipv4Layer)))
+  (cond (not (eqb (get_or s 0 0 / 16) 4)) (Err (Content (UnexpectedVersion (get_or s 0 0 / 16))))
+  (cond (ltb (get_or s 0 0 % 16) 5) (Err (Content (HeaderLengthSmallerThanHeader (get_or s 0 0 % 16))))
+  (cond (ltb (length s) (get_or s 0 0 % 16 * 4)) (Err (Len (too_short (get_or s 0 0 % 16 * 4) s Ipv4Layer)))
+  (Ok (ipv4_fields s (get_or s 0 0 % 16 * 4), rest (drop (get_or s 0 0 % 16 * 4) s))))))
+
+-- The header checksum: RFC 1071 over the header with its checksum field as 0
+abbrev pub ipv4_checksum : Ipv4Header → ℕ
+ipv4_checksum h = checksum (ipv4_bytes (record h { header_checksum = 0 }))
+
+-- ---- IPv6 (RFC 8200, section 3)
+
+pub record Ipv6Header : Type 0 where
+  pub traffic_class : ℕ
+  pub flow_label : ℕ
+  pub payload_length : ℕ
+  pub next_header : ℕ
+  pub hop_limit : ℕ
+  pub source : List ℕ
+  pub destination : List ℕ
+
+abbrev pub ipv6_bytes : Ipv6Header → List ℕ
+ipv6_bytes h =
+  (96 + h.traffic_class / 16) ∷ (h.traffic_class % 16 * 16 + h.flow_label / 65536 % 16) ∷ (h.flow_label / 256 % 256)
+  ∷ (h.flow_label % 256) ∷ be2 h.payload_length ++ h.next_header ∷ h.hop_limit ∷ h.source ++ h.destination
+
+abbrev pub ipv6 : List ℕ → Result (Ipv6Header × Rest) (Ipv6HeaderSliceError LenError)
+ipv6 s =
+  cond (ltb (length s) 40) (Err (Len (too_short 40 s Ipv6Layer)))
+  (cond (not (eqb (get_or s 0 0 / 16) 6)) (Err (Content (UnexpectedVersion (get_or s 0 0 / 16))))
+  (Ok (record {
+    traffic_class = get_or s 0 0 % 16 * 16 + get_or s 1 0 / 16; flow_label = get_or s 1 0 % 16 * 65536 + be16 s 2;
+    payload_length = be16 s 4; next_header = get_or s 6 0; hop_limit = get_or s 7 0;
+    source = take 16 (drop 8 s); destination = take 16 (drop 24 s) }, rest (drop 40 s))))
+
+-- ---- IPv6 extension headers (RFC 8200, section 4; RFC 4302 for the authentication header)
+
+pub record Ipv6Extensions : Type 0 where
+  pub first_header : Option ℕ
+  pub fragmented : Bool
+  pub len : ℕ
+
+abbrev pub is_ext : ℕ → Bool
+is_ext n = eqb n 0 || eqb n 60 || eqb n 43 || eqb n 44 || eqb n 51
+
+abbrev pub ExtsError : Type 0
+ExtsError = Ipv6ExtsHeaderSliceError LenError
+
+-- One header of the given kind at the start of s: its length, the next header, and whether it fragments the payload.
+-- A fragment header (44) has 8 bytes; its fragment offset is the top 13 bits of bytes 2 and 3, the flag M the lowest.
+-- An authentication header (51) gives its length in 4-byte words less 2, others in 8-byte words less 1.
+abbrev pub ext_step : ℕ → List ℕ → Result (ℕ × ℕ × Bool) ExtsError
+ext_step kind s =
+  cond (eqb kind 44)
+    (cond (ltb (length s) 8) (Err (Len (too_short 8 s Ipv6FragLayer)))
+      (Ok (8, get_or s 0 0, eqb (get_or s 3 0 % 2) 1 || not (eqb (be16 s 2 / 8) 0))))
+  (cond (eqb kind 51)
+    (cond (ltb (length s) 12) (Err (Len (too_short 12 s AuthLayer)))
+    (cond (ltb (get_or s 1 0) 1) (Err (Content (IpAuth ZeroPayloadLen)))
+    (cond (ltb (length s) ((get_or s 1 0 + 2) * 4)) (Err (Len (too_short ((get_or s 1 0 + 2) * 4) s AuthLayer)))
+      (Ok ((get_or s 1 0 + 2) * 4, get_or s 0 0, false)))))
+  (cond (ltb (length s) 8) (Err (Len (too_short 8 s ExtLayer)))
+  (cond (ltb (length s) ((get_or s 1 0 + 1) * 8)) (Err (Len (too_short ((get_or s 1 0 + 1) * 8) s ExtLayer)))
+    (Ok ((get_or s 1 0 + 1) * 8, get_or s 0 0, false)))))
+
+-- An error of a header that starts `off` bytes into the chain
+abbrev pub shift : ℕ → ExtsError → ExtsError
+shift off (Len e) = Len (record e { layer_start_offset = e.layer_start_offset + off })
+shift off (Content c) = Content c
+
+abbrev pub Walked : Type 0
+Walked = Result (ℕ × ℕ × Bool) ExtsError
+
+abbrev pub walk_on : (ℕ → ℕ → Bool → Walked) → ℕ → Bool → Result (ℕ × ℕ × Bool) ExtsError → Walked
+walk_on k off frag (Ok r) = k r.1 (off + r.0) (frag || r.2)
+walk_on k off frag (Err e) = Err (shift off e)
+
+-- The headers from `off` on, while the next is an extension: the number after them, where they end, and whether one
+-- fragments. Each header takes at least 8 bytes, so `length s - off + 1` steps are always enough (Lemmas.Chain).
+abbrev pub walk : ℕ → ℕ → List ℕ → ℕ → Bool → Walked
+walk zero next s off frag = Ok (next, off, frag)
+walk (suc f) next s off frag =
+  cond (not (is_ext next)) (Ok (next, off, frag))
+  (cond (eqb next 0) (Err (Content HopByHopNotAtStart))
+  (walk_on (λ nx o fr. walk f nx s o fr) off frag (ext_step next (drop off s))))
+
+abbrev pub chain : ℕ → List ℕ → Walked
+chain next s = walk (length s + 1) next s 0 false
+
+-- A hop-by-hop header first, if `start` says so, and then the chain
+abbrev pub start_at : ℕ → List ℕ → Walked
+start_at start s =
+  cond (eqb start 0)
+    (elim (ext_step 0 s) [
+    | Ok r ↦ walk (length s - r.0 + 1) r.1 s r.0 false
+    | Err e ↦ Err e ])
+    (chain start s)
+
+abbrev pub exts_result : ℕ → List ℕ → Walked → Result (Ipv6Extensions × ℕ × Rest) ExtsError
+exts_result start s (Ok r) =
+  Ok (record { first_header = cond (eqb r.1 0) None (Some start); fragmented = r.2; len = r.1 }, r.0, rest (drop r.1 s))
+exts_result start s (Err e) = Err e
+
+abbrev pub ipv6_exts : ℕ → List ℕ → Result (Ipv6Extensions × ℕ × Rest) ExtsError
+ipv6_exts start s = exts_result start s (start_at start s)
+
+-- ---- UDP (RFC 768)
+
+pub record UdpHeader : Type 0 where
+  pub source_port : ℕ
+  pub destination_port : ℕ
+  pub length : ℕ
+  pub checksum : ℕ
+
+abbrev pub udp_bytes : UdpHeader → List ℕ
+udp_bytes h = be2 h.source_port ++ be2 h.destination_port ++ be2 h.length ++ be2 h.checksum
+
+abbrev pub udp : List ℕ → Result (UdpHeader × Rest) LenError
+udp s = cond (ltb (length s) 8) (Err (too_short 8 s UdpLayer))
+  (Ok (record { source_port = be16 s 0; destination_port = be16 s 2; length = be16 s 4; checksum = be16 s 6 }, rest (drop 8 s)))
+
+-- The words that the UDP checksum covers besides the payload: the pseudo-header with the protocol 17 and the length
+-- field, and the header without its checksum
+abbrev pub udp_pseudo : UdpHeader → List ℕ → List ℕ → List ℕ
+udp_pseudo h source destination =
+  source ++ destination ++ be2 17 ++ be2 h.length ++ be2 h.source_port ++ be2 h.destination_port ++ be2 h.length
+
+abbrev pub udp_checksum_ipv4 : UdpHeader → List ℕ → List ℕ → List ℕ → Result ℕ ValueTooBigError
+udp_checksum_ipv4 h source destination payload =
+  cond (ltb 65527 (length payload)) (Err (record { actual = length payload; max_allowed = 65527 }))
+    (Ok (no_zero (checksum (udp_pseudo h source destination ++ payload))))
+
+abbrev pub udp_checksum_ipv6 : UdpHeader → List ℕ → List ℕ → List ℕ → Result ℕ ValueTooBigError
+udp_checksum_ipv6 h source destination payload =
+  cond (ltb 4294967287 (length payload)) (Err (record { actual = length payload; max_allowed = 4294967287 }))
+    (Ok (no_zero (checksum (udp_pseudo h source destination ++ payload))))
+
+-- ---- TCP (RFC 9293, section 3.1)
+
+pub record TcpHeader : Type 0 where
+  pub source_port : ℕ
+  pub destination_port : ℕ
+  pub sequence_number : ℕ
+  pub acknowledgment_number : ℕ
+  pub ns : Bool
+  pub fin : Bool
+  pub syn : Bool
+  pub rst : Bool
+  pub psh : Bool
+  pub ack : Bool
+  pub urg : Bool
+  pub ece : Bool
+  pub cwr : Bool
+  pub window_size : ℕ
+  pub checksum : ℕ
+  pub urgent_pointer : ℕ
+  pub options : Options
+
+abbrev pub tcp_flags : TcpHeader → ℕ
+tcp_flags h = cond h.fin 1 0 + cond h.syn 2 0 + cond h.rst 4 0 + cond h.psh 8 0 + cond h.ack 16 0 + cond h.urg 32 0
+  + cond h.ece 64 0 + cond h.cwr 128 0
+
+abbrev pub tcp_bytes : TcpHeader → List ℕ
+tcp_bytes h =
+  be2 h.source_port ++ be2 h.destination_port ++ be4 h.sequence_number ++ be4 h.acknowledgment_number
+  ++ ((20 + h.options.len) / 4 % 16 * 16 + cond h.ns 1 0) ∷ tcp_flags h ∷ be2 h.window_size ++ be2 h.checksum
+  ++ be2 h.urgent_pointer ++ options_bytes h.options
+
+abbrev pub tcp_fields : List ℕ → ℕ → TcpHeader
+tcp_fields s n = record {
+  source_port = be16 s 0; destination_port = be16 s 2; sequence_number = be32 s 4; acknowledgment_number = be32 s 8;
+  ns = bit (get_or s 12 0) 0; fin = bit (get_or s 13 0) 0; syn = bit (get_or s 13 0) 1; rst = bit (get_or s 13 0) 2;
+  psh = bit (get_or s 13 0) 3; ack = bit (get_or s 13 0) 4; urg = bit (get_or s 13 0) 5; ece = bit (get_or s 13 0) 6;
+  cwr = bit (get_or s 13 0) 7; window_size = be16 s 14; checksum = be16 s 16; urgent_pointer = be16 s 18;
+  options = options_from s 20 (n - 20) }
+
+abbrev pub tcp : List ℕ → Result (TcpHeader × Rest) (TcpHeaderSliceError LenError)
+tcp s =
+  cond (ltb (length s) 20) (Err (Len (too_short 20 s TcpLayer)))
+  (cond (ltb (get_or s 12 0 / 16) 5) (Err (Content (DataOffsetTooSmall (get_or s 12 0 / 16))))
+  (cond (ltb (length s) (get_or s 12 0 / 16 * 4)) (Err (Len (too_short (get_or s 12 0 / 16 * 4) s TcpLayer)))
+  (Ok (tcp_fields s (get_or s 12 0 / 16 * 4), rest (drop (get_or s 12 0 / 16 * 4) s)))))
+
+-- The pseudo-header of TCP over IPv4 with the protocol 6 and the length of the segment
+abbrev pub tcp_pseudo : List ℕ → List ℕ → ℕ → List ℕ
+tcp_pseudo source destination len = source ++ destination ++ be2 6 ++ be2 len
+
+abbrev pub tcp_checksum_ipv4 : TcpHeader → List ℕ → List ℕ → List ℕ → Result ℕ ValueTooBigError
+tcp_checksum_ipv4 h source destination payload =
+  cond (ltb (65535 - (20 + h.options.len)) (length payload))
+    (Err (record { actual = length payload; max_allowed = 65535 - (20 + h.options.len) }))
+    (Ok (checksum (tcp_pseudo source destination (20 + h.options.len + length payload)
+                   ++ tcp_bytes (record h { checksum = 0 }) ++ payload)))
+
+abbrev pub tcp_checksum_ipv6 : TcpHeader → List ℕ → List ℕ → List ℕ → Result ℕ ValueTooBigError
+tcp_checksum_ipv6 h source destination payload =
+  cond (ltb (4294967295 - (20 + h.options.len)) (length payload))
+    (Err (record { actual = length payload; max_allowed = 4294967295 - (20 + h.options.len) }))
+    (Ok (checksum (source ++ destination ++ be4 (20 + h.options.len + length payload) ++ be2 6
+                   ++ tcp_bytes (record h { checksum = 0 }) ++ payload)))
+
+-- ---- ICMPv4 (RFC 792) and ICMPv6 (RFC 4443)
+
+pub record IcmpHeader : Type 0 where
+  pub type_u8 : ℕ
+  pub code_u8 : ℕ
+  pub checksum : ℕ
+  pub bytes5to8 : List ℕ
+
+abbrev pub icmp_bytes : IcmpHeader → List ℕ
+icmp_bytes h = h.type_u8 ∷ h.code_u8 ∷ be2 h.checksum ++ h.bytes5to8
+
+abbrev pub icmp_fields : List ℕ → IcmpHeader
+icmp_fields s = record { type_u8 = get_or s 0 0; code_u8 = get_or s 1 0; checksum = be16 s 2; bytes5to8 = take 4 (drop 4 s) }
+
+-- A timestamp (13) or its reply (14), with code 0, is exactly 20 bytes, and all of them are its header
+abbrev pub icmpv4_header_len : List ℕ → ℕ
+icmpv4_header_len s = cond ((eqb (get_or s 0 0) 13 || eqb (get_or s 0 0) 14) && eqb (get_or s 1 0) 0) 20 8
+
+abbrev pub icmpv4 : List ℕ → Result (IcmpHeader × Rest) LenError
+icmpv4 s =
+  cond (ltb (length s) 8) (Err (too_short 8 s Icmpv4))
+  (cond (eqb (get_or s 0 0) 13 && eqb (get_or s 1 0) 0 && not (eqb (length s) 20)) (Err (too_short 20 s Icmpv4Timestamp))
+  (cond (eqb (get_or s 0 0) 14 && eqb (get_or s 1 0) 0 && not (eqb (length s) 20)) (Err (too_short 20 s Icmpv4TimestampReply))
+  (Ok (icmp_fields s, rest (drop (icmpv4_header_len s) s)))))
+
+abbrev pub icmpv6 : List ℕ → Result (IcmpHeader × Rest) LenError
+icmpv6 s =
+  cond (ltb (length s) 8) (Err (too_short 8 s Icmpv6))
+  (cond (ltb 4294967295 (length s)) (Err (too_short 4294967295 s Icmpv6))
+  (Ok (icmp_fields s, rest (drop 8 s))))
+
+abbrev pub icmpv4_checksum : IcmpHeader → List ℕ → ℕ
+icmpv4_checksum h payload = checksum (icmp_bytes (record h { checksum = 0 }) ++ payload)
+
+abbrev pub icmpv6_checksum : IcmpHeader → List ℕ → List ℕ → List ℕ → Result ℕ ValueTooBigError
+icmpv6_checksum h source destination payload =
+  cond (ltb 4294967287 (length payload)) (Err (record { actual = length payload; max_allowed = 4294967287 }))
+    (Ok (checksum (source ++ destination ++ be2 58 ++ be4 (8 + length payload)
+                   ++ icmp_bytes (record h { checksum = 0 }) ++ payload)))
+
+-- ---- IP packets: the header, its extensions, and a payload within the lengths that the header gives
+
+pub record IpPayload : Type 0 where
+  pub ip_number : ℕ
+  pub fragmented : Bool
+  pub len_source : LenSource
+
+abbrev pub ip_auth : List ℕ → Result (ℕ × ℕ) (IpAuthHeaderSliceError LenError)
+ip_auth s =
+  cond (ltb (length s) 12) (Err (Len (too_short 12 s AuthLayer)))
+  (cond (ltb (get_or s 1 0) 1) (Err (Content ZeroPayloadLen))
+  (cond (ltb (length s) ((get_or s 1 0 + 2) * 4)) (Err (Len (too_short ((get_or s 1 0 + 2) * 4) s AuthLayer)))
+  (Ok ((get_or s 1 0 + 2) * 4, get_or s 0 0))))
+
+abbrev pub V4Error : Type 0
+V4Error = Ipv4SliceError LenError
+
+abbrev pub V4Packet : Type 0
+V4Packet = Result (Ipv4Header × IpPayload × Rest) V4Error
+
+abbrev pub ipv4_fragmented : Ipv4Header → Bool
+ipv4_fragmented h = h.more_fragments || not (eqb h.fragment_offset 0)
+
+abbrev pub v4_info : Ipv4Header → ℕ → IpPayload
+v4_info h n = record { ip_number = n; fragmented = ipv4_fragmented h; len_source = Ipv4HeaderTotalLen }
+
+abbrev pub ipv4_auth : Ipv4Header → List ℕ → Result (ℕ × ℕ) (IpAuthHeaderSliceError LenError) → V4Packet
+ipv4_auth h p (Ok r) = Ok (h, v4_info h r.1, rest (drop r.0 p))
+ipv4_auth h p (Err (Len e)) =
+  Err (Len (record e { len_source = Ipv4HeaderTotalLen; layer_start_offset = e.layer_start_offset + (20 + h.options.len) }))
+ipv4_auth h p (Err (Content c)) = Err (Exts c)
+
+-- The payload: the bytes after the header up to its total length, and after an authentication header (51)
+abbrev pub ipv4_body : List ℕ → Ipv4Header → List ℕ → V4Packet
+ipv4_body s h t =
+  cond (ltb h.total_len (20 + h.options.len))
+    (Err (Len (record { required_len = 20 + h.options.len; len = h.total_len; len_source = Ipv4HeaderTotalLen;
+                        layer = Ipv4Packet; layer_start_offset = 0 })))
+  (cond (ltb (length t) (h.total_len - (20 + h.options.len)))
+    (Err (Len (record { required_len = h.total_len; len = length s; len_source = Slice; layer = Ipv4Packet; layer_start_offset = 0 })))
+  (cond (not (eqb h.protocol 51)) (Ok (h, v4_info h h.protocol, rest (take (h.total_len - (20 + h.options.len)) t)))
+    (ipv4_auth h (take (h.total_len - (20 + h.options.len)) t) (ip_auth (take (h.total_len - (20 + h.options.len)) t)))))
+
+abbrev pub ipv4_then : List ℕ → Result (Ipv4Header × Rest) (Ipv4HeaderSliceError LenError) → V4Packet
+ipv4_then s (Ok r) = ipv4_body s r.0 r.1.now
+ipv4_then s (Err (Len e)) = Err (Len e)
+ipv4_then s (Err (Content c)) = Err (Header c)
+
+abbrev pub ipv4_packet : List ℕ → V4Packet
+ipv4_packet s = ipv4_then s (ipv4 s)
+
+abbrev pub V6Packet : Type 0
+V6Packet = Result (Ipv6Header × Ipv6Extensions × IpPayload × Rest) (Ipv6SliceError LenError)
+
+-- A length error in the extension headers takes its source from where the payload's length came from if `real`, or
+-- else always from the payload length of the header
+abbrev pub ipv6_exts_then : Ipv6Header → LenSource → Bool → Result (Ipv6Extensions × ℕ × Rest) ExtsError → V6Packet
+ipv6_exts_then h src real (Ok r) = Ok (h, r.0, record { ip_number = r.1; fragmented = r.0.fragmented; len_source = src }, r.2)
+ipv6_exts_then h src real (Err (Len e)) =
+  Err (Len (record e { len_source = cond real src Ipv6HeaderPayloadLen; layer_start_offset = e.layer_start_offset + 40 }))
+ipv6_exts_then h src real (Err (Content c)) = Err (Exts c)
+
+abbrev pub ipv6_payload : Ipv6Header → List ℕ → LenSource → Bool → V6Packet
+ipv6_payload h p src real = ipv6_exts_then h src real (ipv6_exts h.next_header p)
+
+abbrev pub ipv6_body : List ℕ → Ipv6Header → List ℕ → Bool → V6Packet
+ipv6_body s h t real =
+  cond (eqb h.payload_length 0 && ltb 40 (length s)) (ipv6_payload h t Slice real)
+  (cond (ltb (length t) h.payload_length)
+    (Err (Len (record { required_len = h.payload_length + 40; len = length s; len_source = Slice; layer = Ipv6Packet; layer_start_offset = 0 })))
+    (ipv6_payload h (take h.payload_length t) Ipv6HeaderPayloadLen real))
+
+abbrev pub ipv6_then : List ℕ → Bool → Result (Ipv6Header × Rest) (Ipv6HeaderSliceError LenError) → V6Packet
+ipv6_then s real (Ok r) = ipv6_body s r.0 r.1.now real
+ipv6_then s real (Err (Len e)) = Err (Len e)
+ipv6_then s real (Err (Content c)) = Err (Header c)
+
+abbrev pub ipv6_packet_as : Bool → List ℕ → V6Packet
+ipv6_packet_as real s = ipv6_then s real (ipv6 s)
+
+abbrev pub ipv6_packet : List ℕ → V6Packet
+ipv6_packet s = ipv6_packet_as false s
+
+-- ---- ARP (RFC 826)
+
+pub record ArpPacket : Type 0 where
+  pub hw_addr_type : ℕ
+  pub proto_addr_type : ℕ
+  pub operation : ℕ
+  pub sender_hw_addr : List ℕ
+  pub sender_protocol_addr : List ℕ
+  pub target_hw_addr : List ℕ
+  pub target_protocol_addr : List ℕ
+
+abbrev pub arp_len : ArpPacket → ℕ
+arp_len p = 8 + 2 * (length p.sender_hw_addr % 256) + 2 * (length p.sender_protocol_addr % 256)
+
+abbrev pub arp_bytes : ArpPacket → List ℕ
+arp_bytes p = be2 p.hw_addr_type ++ be2 p.proto_addr_type ++ (length p.sender_hw_addr % 256) ∷ (length p.sender_protocol_addr % 256)
+  ∷ be2 p.operation ++ p.sender_hw_addr ++ p.sender_protocol_addr ++ p.target_hw_addr ++ p.target_protocol_addr
+
+-- The hardware addresses have the length of byte 4, the protocol addresses that of byte 5
+abbrev pub arp : List ℕ → Result ArpPacket LenError
+arp s =
+  cond (ltb (length s) 8) (Err (too_short 8 s Arp))
+  (cond (ltb (length s) (8 + 2 * get_or s 4 0 + 2 * get_or s 5 0))
+    (Err (record { required_len = 8 + 2 * get_or s 4 0 + 2 * get_or s 5 0; len = length s; len_source = ArpAddrLengths;
+                   layer = Arp; layer_start_offset = 0 }))
+  (Ok (record {
+    hw_addr_type = be16 s 0; proto_addr_type = be16 s 2; operation = be16 s 6;
+    sender_hw_addr = window s 8 (8 + get_or s 4 0);
+    sender_protocol_addr = window s (8 + get_or s 4 0) (8 + get_or s 4 0 + get_or s 5 0);
+    target_hw_addr = window s (8 + get_or s 4 0 + get_or s 5 0) (8 + 2 * get_or s 4 0 + get_or s 5 0);
+    target_protocol_addr = window s (8 + 2 * get_or s 4 0 + get_or s 5 0) (8 + 2 * get_or s 4 0 + 2 * get_or s 5 0) })))
+
+-- ---- Whole packets: the layers one after the other, each read by the parts above from the bytes where it lies
+
+pub record Layout : Type 0 where
+  pub link_end : ℕ
+  pub net_start : ℕ
+  pub net_end : ℕ
+  pub transport_end : ℕ
+  pub payload_end : ℕ
+
+pub record Ipv4Slice : Type 0 where
+  pub header : Ipv4Header
+  pub payload : IpPayload
+
+pub record Ipv6Slice : Type 0 where
+  pub header : Ipv6Header
+  pub exts : Ipv6Extensions
+  pub payload : IpPayload
+
+abbrev pub Link : Type 0
+Link = LinkSlice Ethernet2Header
+
+abbrev pub Net : Type 0
+Net = NetSlice ArpPacket Ipv4Slice Ipv6Slice
+
+abbrev pub Transport : Type 0
+Transport = TransportSlice IcmpHeader TcpHeader UdpHeader
+
+pub record SlicedPacket : Type 0 where
+  pub link : Option Link
+  pub vlans : List SingleVlanHeader
+  pub net : Option Net
+  pub transport : Option Transport
+  pub layout : Layout
+
+pub record PacketHeaders : Type 0 where
+  pub link : Option Ethernet2Header
+  pub vlans : List SingleVlanHeader
+  pub net : Option Net
+  pub transport : Option Transport
+  pub layout : Layout
+
+abbrev pub Sliced : Type 0
+Sliced = Result SlicedPacket (SliceError LenError)
+
+
+-- The error of a layer that starts at byte a
+abbrev pub at : ℕ → LenError → LenError
+at a e = record e { layer_start_offset = e.layer_start_offset + a }
+
+abbrev pub is_slice : LenSource → Bool
+is_slice Slice = true
+is_slice Ipv4HeaderTotalLen = false
+is_slice Ipv6HeaderPayloadLen = false
+is_slice UdpHeaderLen = false
+is_slice TcpHeaderLen = false
+is_slice ArpAddrLengths = false
+
+-- A transport layer too short for the IP payload: its length came from where the payload's did
+abbrev pub sourced : LenSource → LenError → LenError
+sourced src e = cond (is_slice e.len_source) (record e { len_source = src }) e
+
+-- UDP as the crate's `UdpSlice` reads it: the slice holds the length that the header gives, 0 or at least 8
+abbrev pub udp_slice : List ℕ → Result UdpHeader LenError
+udp_slice s =
+  cond (ltb (length s) 8) (Err (too_short 8 s UdpLayer))
+  (cond (ltb (length s) (be16 s 4))
+    (Err (record { required_len = be16 s 4; len = length s; len_source = Slice; layer = UdpPayloadLayer; layer_start_offset = 0 }))
+  (cond (not (eqb (be16 s 4) 0) && ltb (be16 s 4) 8)
+    (Err (record { required_len = 8; len = be16 s 4; len_source = UdpHeaderLen; layer = UdpLayer; layer_start_offset = 0 }))
+  (Ok (record { source_port = be16 s 0; destination_port = be16 s 2; length = be16 s 4; checksum = be16 s 6 }))))
+
+abbrev pub packet : Option Link → ℕ → List SingleVlanHeader → Option Net → Option Transport → ℕ → ℕ → ℕ → ℕ → Sliced
+packet l le vs n t ns ne te pe = Ok (record { link = l; vlans = vs; net = n; transport = t;
+  layout = record { link_end = le; net_start = ns; net_end = ne; transport_end = te; payload_end = pe } })
+
+-- A transport header that ends where the rest `r` of the bytes a..b begins, and the payload to b
+abbrev pub suffix_then : Option Link → ℕ → List SingleVlanHeader → Net → ℕ → ℕ → ℕ → LenSource → (UdpHeader → Transport)
+  → Result (UdpHeader × Rest) LenError → Sliced
+suffix_then l le vs n ns a b src k (Ok r) = packet l le vs (Some n) (Some (k r.0)) ns a (b - length r.1.now) b
+suffix_then l le vs n ns a b src k (Err e) = Err (Len (sourced src (at a e)))
+
+abbrev pub udp_slice_then : Option Link → ℕ → List SingleVlanHeader → Net → ℕ → ℕ → ℕ → LenSource
+  → Result UdpHeader LenError → Sliced
+udp_slice_then l le vs n ns a b src (Ok h) = packet l le vs (Some n) (Some (Udp h)) ns a (a + 8) (cond (eqb h.length 0) b (a + h.length))
+udp_slice_then l le vs n ns a b src (Err e) = Err (Len (sourced src (at a e)))
+
+abbrev pub tcp_then : Option Link → ℕ → List SingleVlanHeader → Net → ℕ → ℕ → ℕ → LenSource
+  → Result (TcpHeader × Rest) (TcpHeaderSliceError LenError) → Sliced
+tcp_then l le vs n ns a b src (Ok r) = packet l le vs (Some n) (Some (Tcp r.0)) ns a (b - length r.1.now) b
+tcp_then l le vs n ns a b src (Err (Len e)) = Err (Len (sourced src (at a e)))
+tcp_then l le vs n ns a b src (Err (Content c)) = Err (Tcp c)
+
+abbrev pub icmp_then : Option Link → ℕ → List SingleVlanHeader → Net → ℕ → ℕ → ℕ → LenSource → (IcmpHeader → Transport)
+  → Result (IcmpHeader × Rest) LenError → Sliced
+icmp_then l le vs n ns a b src k (Ok r) = packet l le vs (Some n) (Some (k r.0)) ns a (b - length r.1.now) b
+icmp_then l le vs n ns a b src k (Err e) = Err (Len (sourced src (at a e)))
+
+-- The transport layer in the bytes a..b, the payload of an IP packet whose header and extensions are ns..a. A
+-- fragment has none; PacketHeaders (hd) reads UDP without its length.
+abbrev pub transport_at : Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → Net → ℕ → ℕ → ℕ → IpPayload → Sliced
+transport_at hd s l le vs n ns a b i =
+  cond i.fragmented (packet l le vs (Some n) None ns a a b)
+  (cond (eqb i.ip_number 17)
+    (cond hd (suffix_then l le vs n ns a b i.len_source (λ h. Udp h) (udp (window s a b)))
+      (udp_slice_then l le vs n ns a b i.len_source (udp_slice (window s a b))))
+  (cond (eqb i.ip_number 6) (tcp_then l le vs n ns a b i.len_source (tcp (window s a b)))
+  (cond (eqb i.ip_number 1) (icmp_then l le vs n ns a b i.len_source (λ h. Icmpv4 h) (icmpv4 (window s a b)))
+  (cond (eqb i.ip_number 58) (icmp_then l le vs n ns a b i.len_source (λ h. Icmpv6 h) (icmpv6 (window s a b)))
+  (packet l le vs (Some n) None ns a a b)))))
+
+-- An IPv4 packet in the bytes a..b: its payload ends at its total length
+abbrev pub ipv4_at_then : Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → V4Packet → Sliced
+ipv4_at_then hd s l le vs a (Ok r) =
+  transport_at hd s l le vs (Ipv4 (record { header = r.0; payload = r.1 })) a (a + r.0.total_len - length r.2.now)
+    (a + r.0.total_len) r.1
+ipv4_at_then hd s l le vs a (Err (Len e)) = Err (Len (at a e))
+ipv4_at_then hd s l le vs a (Err (Header c)) = Err (Ipv4 c)
+ipv4_at_then hd s l le vs a (Err (Exts c)) = Err (Ipv4Exts c)
+
+abbrev pub ipv4_at : Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → ℕ → Sliced
+ipv4_at hd s l le vs a b = ipv4_at_then hd s l le vs a (ipv4_packet (window s a b))
+
+-- An IPv6 packet in the bytes a..b: its payload follows the extension headers
+abbrev pub ipv6_at_then : Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → V6Packet → Sliced
+ipv6_at_then hd s l le vs a (Ok r) =
+  transport_at hd s l le vs (Ipv6 (record { header = r.0; exts = r.1; payload = r.2 })) a (a + 40 + r.1.len)
+    (a + 40 + r.1.len + length r.3.now) r.2
+ipv6_at_then hd s l le vs a (Err (Len e)) = Err (Len (at a e))
+ipv6_at_then hd s l le vs a (Err (Header c)) = Err (Ipv6 c)
+ipv6_at_then hd s l le vs a (Err (Exts c)) = Err (Ipv6Exts c)
+
+abbrev pub ipv6_at : Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → ℕ → Sliced
+ipv6_at hd s l le vs a b = ipv6_at_then hd s l le vs a (ipv6_packet_as hd (window s a b))
+
+abbrev pub arp_at_then : Option Link → ℕ → List SingleVlanHeader → ℕ → Result ArpPacket LenError → Sliced
+arp_at_then l le vs a (Ok p) = packet l le vs (Some (Arp p)) None a (a + arp_len p) (a + arp_len p) (a + arp_len p)
+arp_at_then l le vs a (Err e) = Err (Len (at a e))
+
+abbrev pub arp_at : List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → Sliced
+arp_at s l le vs a = arp_at_then l le vs a (arp (drop a s))
+
+-- The net layer from byte a on: IPv4 (0x0800), IPv6 (0x86dd), ARP (0x0806), or else only a payload
+abbrev pub net_at : Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → ℕ → Sliced
+net_at hd s l le vs a et =
+  cond (eqb et 2048) (ipv4_at hd s l le vs a (length s))
+  (cond (eqb et 34525) (ipv6_at hd s l le vs a (length s))
+  (cond (eqb et 2054) (arp_at s l le vs a)
+  (packet l le vs None None a a a (length s))))
+
+-- 802.1Q (0x8100), 802.1ad (0x88a8), and the older 0x9100
+abbrev pub is_vlan : ℕ → Bool
+is_vlan t = eqb t 33024 || eqb t 34984 || eqb t 37120
+
+-- Up to k more VLAN tags from byte a on, then the net layer
+abbrev pub tags : ℕ → Bool → List ℕ → Option Link → ℕ → List SingleVlanHeader → ℕ → ℕ → Sliced
+tags zero hd s l le vs a et = net_at hd s l le vs a et
+tags (suc k) hd s l le vs a et =
+  cond (is_vlan et)
+    (elim (vlan (drop a s)) [
+    | Ok r ↦ tags k hd s l le (vs ++ [ r.0 ]) (a + 4) r.0.ether_type
+    | Err e ↦ Err (Len (at a e)) ])
+    (net_at hd s l le vs a et)
+
+-- An IP packet by its version. PacketHeaders (hd) finds a slice of fewer than 20 bytes too short for IPv4 first.
+abbrev pub ip_at : Bool → List ℕ → Sliced
+ip_at hd s =
+  cond (eqb (length s) 0)
+    (Err (Len (record { required_len = 1; len = 0; len_source = Slice; layer = IpHeaderLayer; layer_start_offset = 0 })))
+  (cond (eqb (get_or s 0 0 / 16) 4)
+    (cond (hd && ltb (length s) 20) (Err (Len (too_short 20 s Ipv4Layer)))
+    (cond (ltb (get_or s 0 0 % 16) 5) (Err (Ip (Ipv4HeaderLengthSmallerThanHeader (get_or s 0 0 % 16))))
+    (cond (ltb (length s) (get_or s 0 0 % 16 * 4)) (Err (Len (too_short (get_or s 0 0 % 16 * 4) s Ipv4Layer)))
+    (ipv4_at hd s None 0 [] 0 (length s)))))
+  (cond (eqb (get_or s 0 0 / 16) 6) (ipv6_at hd s None 0 [] 0 (length s))
+  (Err (Ip (UnsupportedIpVersion (get_or s 0 0 / 16))))))
+
+abbrev pub eth_then : Bool → List ℕ → Result (Ethernet2Header × Rest) LenError → Sliced
+eth_then hd s (Ok r) = tags 3 hd s (Some (Ethernet2 r.0)) 14 [] 14 r.0.ether_type
+eth_then hd s (Err e) = Err (Len e)
+
+abbrev pub ethernet_at : Bool → List ℕ → Sliced
+ethernet_at hd s = eth_then hd s (ethernet2 s)
+
+abbrev pub link_header : Option Link → Option Ethernet2Header
+link_header (Some (Ethernet2 h)) = Some h
+link_header (Some (EtherPayload t)) = None
+link_header None = None
+
+abbrev pub to_headers : SlicedPacket → PacketHeaders
+to_headers p = record { link = link_header p.link; vlans = p.vlans; net = p.net; transport = p.transport; layout = p.layout }
+
+abbrev pub headers : Sliced → Result PacketHeaders (SliceError LenError)
+headers (Ok p) = Ok (to_headers p)
+headers (Err e) = Err e

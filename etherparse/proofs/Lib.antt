@@ -1,0 +1,138 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Checksum
+pub mod Packet
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, get_or, lengths, elements, set, replicate, length-drop, get_or-drop, take_of_length-le, drop-eq-get_or-cons
+from Rattle.etherparse.crate.proofs.Checksum use weights-at, weights-end, Bytes, cols-weights, sum-norm
+from Rattle.etherparse.crate.needs use impl-Ipv6ExtensionsSlice-from_slice-chain-preserved-goal, data-returns-goal, sixteen-returns-goal, options_at-loop-i-preserved-goal, push_first-returns-goal
+from std.List use append_assoc, append-nil, ◌++◌
+from std.Path use ap, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.etherparse.specs.Lemmas.Chain use ext_step-fits, walk-step, walk-enough
+from Rattle.etherparse.specs use ext_step, is_ext, walk, exts_result, cols, weights, norm, sum
+from RattleChecker.Goals.EachItem use EachItem
+from RattleGenerated.Prelude use true, false, eqb, ◌||◌, Some, ◌*◌, ◌^◌, ◌/◌, ◌%◌, inl, inr
+from native.List use get_elem?
+from RattleGenerated.Prelude use
+    Err, List, Ok, Result, [], cond, drop, take, eqb, leb, length, ltb, ℕ, ◌∷◌, ◌≤◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌||◌, refl
+from Prim.Native.Nat use suc, zero
+
+-- From smoltcp-rattle's smoltcp/proofs/Lib.antt at commit aa7bf33: the vector checksum.
+
+-- The bytes from `i` on, one or two at a time.
+pub drop-two : (m : List ℕ) (i : ℕ) → i + 1 < length m → drop i m ≡ get_or m i 0 ∷ get_or m (i + 1) 0 ∷ drop (i + 2) m
+drop-two [] _ lt = absurd (omega only lt)
+drop-two (_ ∷ []) zero lt = absurd (omega only lt)
+drop-two (_ ∷ _ ∷ _) zero _ = refl
+drop-two (_ ∷ rest) (suc i) lt = grind (drop-two rest i (omega only lt))
+
+pub drop-one : (m : List ℕ) (i : ℕ) → i + 1 ≡ length m → drop i m ≡ get_or m i 0 ∷ []
+drop-one [] _ eq = absurd (omega only eq)
+drop-one (_ ∷ []) zero _ = refl
+drop-one (_ ∷ _ ∷ _) zero eq = absurd (omega only eq)
+drop-one (_ ∷ rest) (suc i) eq = grind (drop-one rest i (omega only eq))
+
+pub drop-end : (m : List ℕ) (i : ℕ) → length m ≤ i → drop i m ≡ []
+drop-end [] zero _ = refl
+drop-end [] (suc _) _ = refl
+drop-end (_ ∷ _) zero le = absurd (omega only le)
+drop-end (_ ∷ rest) (suc i) le = drop-end rest i (omega only le)
+
+-- The bytes of a slice of `u8`s are below 256.
+pub items-bytes {𝓁} : (m : List ℕ) → EachItem {𝓁, 0} ℕ (λ x. x < 2 ^ 8) m → Bytes m
+items-bytes [] each i = grind
+items-bytes (x ∷ r) each zero = each zero x refl
+items-bytes (x ∷ r) each (suc i) = items-bytes {𝓁} r (λ k y e. each (suc k) y e) i
+
+pub data-returns {𝓁} : data-returns-goal {𝓁}
+data-returns known =
+  let m = known.args.bytes.now in
+  let inv = known.loop-i.invariant in
+  let b : Bytes m = items-bytes {𝓁} m known.ranges.bytes-items in
+  let l : 32 * known.chunks.result ≤ length m = omega only (inv.5, inv.6) in
+  let c : known.chunks.result ≤ 16777215 = omega only (inv.5, inv.7) in
+  let cw = cols-weights m known.chunks.result b l c in
+  let s = sum-norm m b in
+  let past : length m ≤ known.loop-i.i = omega only (inv.6, known.loop-i-test.is) in
+  let e = weights-end m known.loop-i.i (known.loop-i.i % 2) past in
+  grind (inv.0, inv.4, cw, s, e, known.folded.ensures.value)
+
+-- The first k + 1 bytes from `a` on
+pub take-suc-drop : (s : List ℕ) (a b k : ℕ) → b ≡ a + 1 → a < length s → take (suc k) (drop a s) ≡ get_or s a 0 ∷ take k (drop b s)
+take-suc-drop s a b k e lt =
+  rw (drop-eq-get_or-cons s a 0 lt) (ap (λ j. get_or s a 0 ∷ take k (drop j s)) {x = suc a} {y = b} (omega only e))
+
+pub sixteen-returns {𝓁} : sixteen-returns-goal {𝓁}
+sixteen-returns known =
+  let s = known.args.s.now in
+  let a = known.args.a in
+  let r = known.requires in
+  rw (take-suc-drop s a (a + 1) 15 refl (omega only r), take-suc-drop s (a + 1) (a + 2) 14 omega (omega only r), take-suc-drop s (a + 2) (a + 3) 13 omega (omega only r), take-suc-drop s (a + 3) (a + 4) 12 omega (omega only r), take-suc-drop s (a + 4) (a + 5) 11 omega (omega only r), take-suc-drop s (a + 5) (a + 6) 10 omega (omega only r), take-suc-drop s (a + 6) (a + 7) 9 omega (omega only r), take-suc-drop s (a + 7) (a + 8) 8 omega (omega only r), take-suc-drop s (a + 8) (a + 9) 7 omega (omega only r), take-suc-drop s (a + 9) (a + 10) 6 omega (omega only r), take-suc-drop s (a + 10) (a + 11) 5 omega (omega only r), take-suc-drop s (a + 11) (a + 12) 4 omega (omega only r), take-suc-drop s (a + 12) (a + 13) 3 omega (omega only r), take-suc-drop s (a + 13) (a + 14) 2 omega (omega only r), take-suc-drop s (a + 14) (a + 15) 1 omega (omega only r), take-suc-drop s (a + 15) (a + 16) 0 omega (omega only r)) (grind (elements, get_elem?-eq-get_or, known.element-s.is))
+
+-- Writing byte i of the options
+pub fill-step : (X : List ℕ) (i k v : ℕ) → i < length X → get_or X i 0 ≡ v →
+  set (take i X ++ replicate (suc k) 0) i v ≡ take (suc i) X ++ replicate k 0
+unfolding replicate
+fill-step [] i k v lt _ = absurd (omega only lt)
+fill-step (x ∷ r) zero k v _ e = ap (λ y. y ∷ replicate k 0) (sym e)
+fill-step (x ∷ r) (suc i) k v lt e = ap (λ l. x ∷ l) (fill-step r i k v (omega only lt) e)
+
+pub options_at-loop-i-preserved {𝓁} : options_at-loop-i-preserved-goal {𝓁}
+options_at-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let X = drop known.args.a known.args.s.now in
+  let r = known.requires in
+  let t = known.loop-i-test.is in
+  let lx : i < length X = omega (length-drop known.args.a known.args.s.now, r.fits, t) in
+  let p = get_elem?-eq-get_or known.args.s.now 0 {n = known.args.a + i} (omega (r.fits, t)) in
+  let q : get_or known.args.s.now (known.args.a + i) 0 ≡ known.element-s.value = cc (p, known.element-s.is) in
+  let v : get_or X i 0 ≡ known.element-s.value = get_or-drop known.args.a known.args.s.now i 0 ∙ q in
+  let room : 40 - i ≡ suc (40 - (i + 1)) = omega (r.room, t) in
+  let step = fill-step X i (40 - (i + 1)) known.element-s.value lx v in
+  (rw (inv.0, room, step, known.i.is) (ap (λ j. take j X ++ replicate (40 - (i + 1)) 0) {x = suc i} {y = i + 1} omega), omega (inv.1, t, known.i.is))
+
+pub push_first-returns {𝓁} : push_first-returns-goal {𝓁}
+push_first-returns known =
+  let inv = known.loop-i.invariant in
+  let b = known.args.bytes.now in
+  let same : take known.loop-i.i b ≡ take known.args.n b =
+    elim known.not-then-i-n.branch [
+    | inl way ↦ ap (λ k. take k b) {x = known.loop-i.i} {y = known.args.n} (omega only (way.if-i-n.is, inv.2))
+    | inr way ↦
+        take_of_length-le b {i = known.loop-i.i} (omega only (known.ranges.bytes-length, way.if-i-lt40.is))
+        ∙ sym (take_of_length-le b {i = known.args.n} (omega only (known.ranges.bytes-length, way.if-i-n.is, way.if-i-lt40.is))) ]
+  in
+  rw (known.end-out, inv.0, same) refl
+
+pub impl-Ipv6ExtensionsSlice-from_slice-chain-preserved {𝓁} : impl-Ipv6ExtensionsSlice-from_slice-chain-preserved-goal {𝓁}
+impl-Ipv6ExtensionsSlice-from_slice-chain-preserved known =
+  let s = known.args.slice.now in
+  let L = length known.args.slice.now in
+  let o = known.chain.off in
+  let n = known.chain.next in
+  let fg = known.chain.fragmented in
+  let r = known.in-Ok-ext_step.field-0 in
+  let inv = known.chain.invariant in
+  let e1 : ext_step n (drop o s) ≡ Ok r =
+    cc (known.ext_step-2.ensures.value, known.in-Ok-ext_step.is, known.index.ensures.value) in
+  let ft = ext_step-fits n (drop o s) r e1 in
+  let ld = length-drop o s in
+  let x : is_ext n ≡ true = cc (known.is_ext.ensures.value, known.chain-test.is) in
+  let z : eqb n 0 ≡ false = grind only (known.if-next-eq0.is) in
+  let fr : known.after-if-fragmented.value ≡ (fg || r.2) = grind_qf in
+  let one : L - o + 1 ≡ suc (L - o) = omega in
+  let w : walk (L - o + 1) n s o fg ≡ walk (L - (o + r.0) + 1) r.1 s (o + r.0) (fg || r.2) =
+    ap (λ f. walk f n s o fg) one ∙ walk-step (L - o) n o s fg r x z e1
+    ∙ walk-enough (L - o) (L - (o + r.0) + 1) r.1 (o + r.0) s (fg || r.2)
+        (omega only (ft.0, ft.1, ld, inv.0)) (omega only (ft.0)) (omega only (ft.1, ld, inv.0)) in
+  (omega (inv.0, ft.1, ld, known.off.is),
+   rw (known.off.is, fr) (ap (λ v. exts_result known.args.start s v) (sym w) ∙ inv.1))
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, drop-two, drop-one, drop-end,
+    weights-at, weights-end, append_assoc, append-nil, take_next)

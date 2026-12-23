@@ -1,0 +1,77 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.etherparse.crate.given use tags_at-given, impl-Ipv6ExtensionsSlice-from_slice-given, data_scalar-given, data-given, lane_sums-given, options_at-given, push_first-given, push_all-given
+from Rattle.etherparse.specs use cols, weights, fold, exts_result, walk, ipv6_exts, tags
+from RattleGenerated.Prelude use ℕ, None, [], drop, take, length, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌++◌
+from native.List use replicate
+
+-- The checksum's loops, from smoltcp-rattle's smoltcp/proofs/Invariants.antt at commit aa7bf33
+
+abbrev pub data_scalar {𝓁} : data_scalar-given {𝓁, _}
+data_scalar = record {
+  loop-i = λ now. (fold now.acc None (drop now.i now.bytes.now) ≡ fold 0 None now.bytes.now)
+                   × (now.i ≤ length now.bytes.now) × (now.n ≡ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub lane_sums {𝓁} : lane_sums-given {𝓁, _}
+lane_sums = record {
+  loop-c = λ now. (now.acc ≡ cols now.c now.bytes.now) × (now.c ≤ now.chunks);
+  loop-c-measure = λ now. now.chunks - now.c;
+}
+
+abbrev pub «data» {𝓁} : data-given {𝓁, _}
+«data» = record {
+  loop-j = λ now. (now.total + weights (now.j % 2) (drop now.j now.lanes) ≡ weights 0 now.lanes) × (now.j ≤ 32)
+                  × (now.total ≤ 1099511627776 * now.j) × (now.lanes ≡ cols now.chunks now.bytes.now)
+                  × (now.chunks ≡ now.n / 32) × (now.n ≡ length now.bytes.now) × (now.n < 536870912);
+  loop-j-measure = λ now. 32 - now.j;
+  loop-i = λ now. (now.total + weights (now.i % 2) (drop now.i now.bytes.now)
+                     ≡ weights 0 now.lanes + weights 0 (drop (32 * now.chunks) now.bytes.now))
+                  × (32 * now.chunks ≤ now.i) × (now.i ≤ now.n)
+                  × (now.total ≤ 35184372088832 + 65280 * (now.i - 32 * now.chunks))
+                  × (now.lanes ≡ cols now.chunks now.bytes.now)
+                  × (now.chunks ≡ now.n / 32) × (now.n ≡ length now.bytes.now) × (now.n < 536870912);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+-- The options are copied byte by byte.
+abbrev pub options_at {𝓁} : options_at-given {𝓁, _}
+options_at = record {
+  loop-i = λ now. (now.buf ≡ take now.i (drop now.a now.s.now) ++ replicate (40 - now.i) 0) × (now.i ≤ now.n);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub push_first {𝓁} : push_first-given {𝓁, _}
+push_first = record {
+  loop-i = λ now. (now.out.old ≡ now.args.out.old ++ take now.i now.bytes.now) × (now.i ≤ 40) × (now.i ≤ now.n);
+  loop-i-measure = λ now. 40 - now.i;
+}
+
+abbrev pub push_all {𝓁} : push_all-given {𝓁, _}
+push_all = record {
+  loop-b = λ now. now.out.old ++ now.b-iterator ≡ now.args.out.old ++ now.bytes.now;
+}
+
+-- The chain of extension headers: what is left of it gives the whole answer
+abbrev pub impl-Ipv6ExtensionsSlice-from_slice {𝓁} : impl-Ipv6ExtensionsSlice-from_slice-given {𝓁, _}
+impl-Ipv6ExtensionsSlice-from_slice = record {
+  chain = λ now. (now.off ≤ length now.slice.now)
+    × (exts_result now.args.start now.slice.now
+         (walk (length now.slice.now - now.off + 1) now.next now.slice.now now.off now.fragmented)
+       ≡ ipv6_exts now.args.start now.slice.now);
+  chain-measure = λ now. length now.slice - now.off;
+}
+
+-- The VLAN tags: what is left of them, with the tags read so far, gives the whole answer
+abbrev pub tags_at {𝓁} : tags_at-given {𝓁, _}
+tags_at = record {
+  tags = λ now. (length now.vlans ≤ 3) × (now.a ≤ length now.data.now)
+    × (tags (3 - length now.vlans) now.hd now.data.now now.link now.link_end now.vlans now.a now.et
+       ≡ tags 3 now.hd now.data.now now.link now.link_end [] now.link_end now.ether_type);
+  tags-measure = λ now. 3 - length now.vlans;
+}

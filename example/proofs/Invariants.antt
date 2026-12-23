@@ -1,0 +1,13 @@
+-- Copyright 2026 The etherparse-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.example.crate.given use reread-given
+from RattleGenerated.Prelude use ◌++◌, ◌≡◌
+from Rattle.etherparse.specs use udp_bytes
+
+abbrev pub reread {𝓁} : reread-given {𝓁, _}
+reread = record {
+  loop-b = λ now. now.bytes ++ now.b-iterator ≡ udp_bytes now.header.now ++ now.payload.now;
+}

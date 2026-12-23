@@ -1,0 +1,15 @@
+{
+  "name": "etherparse-rattle",
+  "owner": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "description": "Use etherparse-rattle, proved network packet headers for Rattle: Ethernet II, VLAN, IPv4 and IPv6 with their extension headers, UDP, TCP and ICMP, read from bytes and written back, with their checksums.",
+  "plugins": [
+    {
+      "name": "etherparse-rattle",
+      "source": "./",
+      "description": "Use etherparse-rattle, proved network packet headers for Rattle: Ethernet II, VLAN, IPv4 and IPv6 with their extension headers, UDP, TCP and ICMP, read from bytes and written back, with their checksums."
+    }
+  ]
+}
